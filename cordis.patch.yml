@@ -4,7 +4,6 @@
       name: '@local/dsh-connect'
       config:
         mode: 'use'
-        baseUrl: 'http://127.0.0.1:3399'
         keyEnv: 'CONNECT_REMOTE_KEY'
         timeoutMs: 15000
     # 通信入口：connect_comm 经 Connect EA2A 的 POST /api/ea2a/message 投递消息
@@ -12,7 +11,6 @@
       name: '@local/dsh-connect'
       config:
         mode: 'comm'
-        commBaseUrl: 'http://127.0.0.1:3400'
         commKeyEnv: 'CONNECT_COMM_KEY'
         instanceName: 'dsh'
         timeoutMs: 15000

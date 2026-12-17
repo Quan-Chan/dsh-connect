@@ -58,16 +58,24 @@ function fakeCtx() {
   const toolMap = new Map();
   const effects = [];
   const logs = [];
+  const skills = [];
   const services = new Map();
   return {
     toolMap,
     effects,
     logs,
+    skillList: skills,
     services,
     tools: {
       register(tool) {
         if (typeof tool.name !== 'string' || !tool.name) throw new Error('tool name is required');
         toolMap.set(tool.name, tool);
+      },
+    },
+    skills: {
+      register(skill) {
+        skills.push(skill);
+        return () => {};
       },
     },
     effect(fn) {
@@ -144,17 +152,29 @@ const connect = await startServer((req, res, rawBody) => {
 
 try {
   assert.equal(plugin.name, 'connect');
-  assert.deepEqual(plugin.inject, ['tools']);
+  assert.deepEqual(plugin.inject, ['tools', 'skills']);
 
   const useCtx = fakeCtx();
-  plugin.apply(useCtx, { mode: 'use', baseUrl: connect.url, keyEnv: 'VERIFY_REMOTE_KEY' });
+  plugin.apply(useCtx, { mode: 'use', keyEnv: 'VERIFY_REMOTE_KEY' });
   assert.deepEqual([...useCtx.toolMap.keys()].sort(), ['connect_control', 'connect_sessions']);
+  assert.equal(useCtx.skillList.length, 1);
+  assert.equal(useCtx.skillList[0].name, 'connect-remote-control');
+  assert.match(useCtx.skillList[0].content, /connect_sessions\(\{ baseUrl \}\)/);
+  assert.match(useCtx.skillList[0].content, /connect_control\(\{ baseUrl, action, sessionId/);
+  assert.match(useCtx.skillList[0].content, /每次调用都必须传 baseUrl/);
+  assert.equal(useCtx.skillList[0].source, 'bundled');
+  pass('使用入口注册 connect-remote-control skill，讲清每次传入 baseUrl 与两个工具的用法');
 
   const sessions = useCtx.toolMap.get('connect_sessions');
   const control = useCtx.toolMap.get('connect_control');
 
   let before = connectRequests.length;
-  let result = await sessions.execute({}, {});
+  await assert.rejects(async () => sessions.execute({}, {}), /needs a non-empty baseUrl/);
+  await assert.rejects(async () => control.execute({ action: 'message', sessionId: 'conv-1', text: 'x' }, {}), /needs a non-empty baseUrl/);
+  assert.equal(connectRequests.length, before, '缺 baseUrl 不发请求');
+  await assert.rejects(async () => sessions.execute({ baseUrl: 'not a url' }, {}), /must be an http\(s\) URL/);
+  assert.equal(connectRequests.length, before, '坏 baseUrl 不发请求');
+  let result = await sessions.execute({ baseUrl: connect.url }, {});
   let got = connectRequests[before];
   assert.equal(got.method, 'GET');
   assert.equal(got.url, '/api/sessions');
@@ -163,7 +183,7 @@ try {
   pass('connect_sessions 发出 GET /api/sessions 并带远程控制 Bearer');
 
   before = connectRequests.length;
-  await control.execute({ action: 'message', sessionId: 'conv-1', text: 'hello from DSH' }, {});
+  await control.execute({ baseUrl: connect.url, action: 'message', sessionId: 'conv-1', text: 'hello from DSH' }, {});
   got = connectRequests[before];
   assert.equal(got.method, 'POST');
   assert.equal(got.url, '/api/sessions/conv-1/messages');
@@ -173,7 +193,7 @@ try {
   pass('connect_control action=message 发出 POST /api/sessions/:id/messages {text}');
 
   before = connectRequests.length;
-  await control.execute({ action: 'command', sessionId: 'conv-1', command: 'interrupt', args: '{"label":"checkpoint"}' }, {});
+  await control.execute({ baseUrl: connect.url, action: 'command', sessionId: 'conv-1', command: 'interrupt', args: '{"label":"checkpoint"}' }, {});
   got = connectRequests[before];
   assert.equal(got.method, 'POST');
   assert.equal(got.url, '/api/sessions/conv-1/commands');
@@ -182,7 +202,7 @@ try {
   pass('connect_control action=command 发出 POST /api/sessions/:id/commands {command,args}');
 
   before = connectRequests.length;
-  await control.execute({ action: 'stop', sessionId: 'conv-1' }, {});
+  await control.execute({ baseUrl: connect.url, action: 'stop', sessionId: 'conv-1' }, {});
   got = connectRequests[before];
   assert.equal(got.method, 'POST');
   assert.equal(got.url, '/api/sessions/conv-1/stop');
@@ -190,27 +210,32 @@ try {
   pass('connect_control action=stop 发出 POST /api/sessions/:id/stop');
 
   before = connectRequests.length;
-  await assert.rejects(control.execute({ action: 'settings', sessionId: 'conv-1' }, {}), /message, command or stop/);
+  await assert.rejects(control.execute({ baseUrl: connect.url, action: 'settings', sessionId: 'conv-1' }, {}), /message, command or stop/);
   assert.equal(connectRequests.length, before);
-  await assert.rejects(control.execute({ action: 'message', sessionId: 'conv-1', text: '   ' }, {}), /non-empty text/);
+  await assert.rejects(control.execute({ baseUrl: connect.url, action: 'message', sessionId: 'conv-1', text: '   ' }, {}), /non-empty text/);
   assert.equal(connectRequests.length, before);
   pass('connect_control 拒绝未知 action 与空 text，未发请求');
 
   const commCtx = fakeCtx();
   plugin.apply(commCtx, {
     mode: 'comm',
-    commBaseUrl: connect.url,
     commKeyEnv: 'VERIFY_COMM_KEY',
     instanceName: 'dsh-verify',
     agentId: 'agent-7',
     agentName: 'Verify Agent',
   });
   assert.deepEqual([...commCtx.toolMap.keys()], ['connect_comm']);
+  assert.equal(commCtx.skillList.length, 1);
+  assert.equal(commCtx.skillList[0].name, 'connect-ea2a-outbound');
+  assert.match(commCtx.skillList[0].content, /connect_comm\(\{ baseUrl, sessionId/);
+  assert.match(commCtx.skillList[0].content, /api\/ea2a\/message/);
+  pass('通信入口注册 connect-ea2a-outbound skill，讲清 connect_comm 与幂等 id');
   const comm = commCtx.toolMap.get('connect_comm');
   const images = [{ name: 'a.png', mime: 'image/png', dataUrl: 'data:image/png;base64,AA==' }];
 
   before = connectRequests.length;
   result = await comm.execute({
+    baseUrl: connect.url,
     sessionId: 'conv-1',
     text: 'hello Connect',
     about: 'runs verification',
@@ -244,7 +269,7 @@ try {
   pass('connect_comm 用 EA2A v1 信封 POST /api/ea2a/message，Bearer、字段与 Idempotency-Key 一致');
 
   before = connectRequests.length;
-  result = await comm.execute({ sessionId: 'conv-1', text: 'duplicate check' }, {});
+  result = await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'duplicate check' }, {});
   assert.equal(result.status, 200);
   assert.equal(result.duplicate, true);
   assert.equal(result.accepted, false);
@@ -252,7 +277,7 @@ try {
 
   let rejected = null;
   try {
-    await comm.execute({ sessionId: 'conv-1', text: 'unauthorized check' }, {});
+    await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'unauthorized check' }, {});
   } catch (error) {
     rejected = error;
   }
@@ -261,15 +286,23 @@ try {
   pass('connect_comm 把 401 变成错误且错误文本不含令牌');
 
   const commDefaultCtx = fakeCtx();
-  plugin.apply(commDefaultCtx, { mode: 'comm', commBaseUrl: connect.url, commKeyEnv: 'VERIFY_COMM_KEY' });
+  plugin.apply(commDefaultCtx, { mode: 'comm', commKeyEnv: 'VERIFY_COMM_KEY' });
   before = connectRequests.length;
-  await commDefaultCtx.toolMap.get('connect_comm').execute({ sessionId: 'conv-1', text: 'minimal envelope' }, {});
+  await commDefaultCtx.toolMap.get('connect_comm').execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'minimal envelope' }, {});
   got = connectRequests[before];
   sent = JSON.parse(got.rawBody);
   assert.deepEqual(sent.from, { instance: 'dsh' });
   assert.deepEqual(Object.keys(sent).sort(), ['from', 'id', 't', 'text', 'to', 'version']);
   assert.equal(sent.id.includes('undefined'), false);
   pass('connect_comm 默认只写 from.instance，省略可选字段');
+
+  before = connectRequests.length;
+  result = await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'idempotent retry', id: 'msg-retry-0001' }, {});
+  got = connectRequests[before];
+  sent = JSON.parse(got.rawBody);
+  assert.equal(sent.id, 'msg-retry-0001');
+  assert.equal(got.headers['idempotency-key'], 'msg-retry-0001');
+  pass('connect_comm 可复用调用方给出的 id，Idempotency-Key 与信封 id 一致');
 
   const followups = [];
   const receiveCtx = fakeCtx();
@@ -288,6 +321,11 @@ try {
     commKeyEnv: 'VERIFY_COMM_KEY',
     sessionId: 'dsh-verify-inbox',
   });
+  assert.equal(receiveCtx.skillList.length, 1);
+  assert.equal(receiveCtx.skillList[0].name, 'connect-ea2a-inbox');
+  assert.match(receiveCtx.skillList[0].content, /targets\.json/);
+  assert.match(receiveCtx.skillList[0].content, /\/api\/ea2a\/message/);
+  pass('接收入口注册 connect-ea2a-inbox skill，讲清 Connect 目标表与 DSH 侧路径');
   const listening = await waitFor(() => receiveCtx.logs.find((line) => line.startsWith('connect receive listening:')));
   const recvPort = Number(/port=(\d+)/.exec(listening)[1]);
   const recvBase = 'http://127.0.0.1:' + recvPort;
@@ -400,6 +438,17 @@ try {
 
   assert.equal(JSON.stringify(receiveCtx.logs).includes(COMM_TOKEN), false, '接收入口日志不含令牌');
   assert.equal(JSON.stringify(useCtx.logs).includes(REMOTE_TOKEN), false);
+
+  assert.throws(
+    () => plugin.apply(fakeCtx(), { mode: 'use', baseUrl: connect.url, keyEnv: 'VERIFY_REMOTE_KEY' }),
+    /baseUrl is no longer accepted/,
+    '旧配置字段 baseUrl 必须被拒绝',
+  );
+  assert.throws(
+    () => plugin.apply(fakeCtx(), { mode: 'comm', commBaseUrl: connect.url, commKeyEnv: 'VERIFY_COMM_KEY' }),
+    /commBaseUrl is no longer accepted/,
+    '旧配置字段 commBaseUrl 必须被拒绝',
+  );
 
   for (const dispose of receiveCtx.effects) {
     if (typeof dispose === 'function') dispose();
