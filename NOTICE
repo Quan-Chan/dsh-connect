@@ -1,0 +1,11 @@
+dsh-connect
+Copyright 2026 The dsh-connect Authors
+
+This product is licensed under the Apache License, Version 2.0. The full
+license text is in the LICENSE file.
+
+This plugin is the DeepSeek Harness side of the Connect interlink and uses
+the EA2A and remote-control HTTP protocols of Connect:
+https://github.com/Quan-Chan/Connect
+Connect is Copyright 2026 The Connect Authors and licensed under the
+Apache License, Version 2.0.

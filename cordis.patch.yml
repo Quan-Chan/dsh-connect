@@ -1,0 +1,27 @@
+# 使用入口：远程控制接口（connect_control、connect_sessions）
+- insert:
+    - id: connect-use
+      name: '@local/dsh-connect'
+      config:
+        mode: 'use'
+        baseUrl: 'http://127.0.0.1:3399'
+        keyEnv: 'CONNECT_REMOTE_KEY'
+        timeoutMs: 15000
+    # 通信入口：connect_comm 经 Connect EA2A 的 POST /api/ea2a/message 投递消息
+    - id: connect-comm
+      name: '@local/dsh-connect'
+      config:
+        mode: 'comm'
+        commBaseUrl: 'http://127.0.0.1:3400'
+        commKeyEnv: 'CONNECT_COMM_KEY'
+        instanceName: 'dsh'
+        timeoutMs: 15000
+    # 接收入口：DSH 自建 POST /api/ea2a/message，接收 Connect 的 EA2A 出站并注入指定 DSH 会话
+    - id: connect-receive
+      name: '@local/dsh-connect'
+      config:
+        mode: 'receive'
+        listenHost: '127.0.0.1'
+        listenPort: 3421
+        commKeyEnv: 'CONNECT_COMM_KEY'
+        sessionId: 'dsh-connect-inbox'
