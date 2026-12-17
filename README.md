@@ -1,6 +1,6 @@
 # Connect 互联 bundle（DSH 侧）
 
-本包是 DeepSeek Harness 的 Host 插件 bundle，按 Apache License 2.0 发布。许可全文见同目录 [LICENSE](LICENSE)，版权与来源说明见 [NOTICE](NOTICE)。
+本包是 DeepSeek Harness 的 Host 插件 bundle，按 Apache License 2.0（Apache-2.0）发布。许可全文见同目录 [LICENSE](LICENSE)，版权与来源说明见 [NOTICE](NOTICE)。
 
 同一个包提供使用、通信、接收三个插件入口。使用入口调用 Connect 的 remote-control HTTP 接口，通信入口调用 Connect 的 EA2A 接收接口，接收入口在 DSH 侧起一个 HTTP 服务，接收 Connect 经 EA2A 出站目标投来的消息。
 
@@ -198,4 +198,4 @@ node verify/verify.mjs
 
 ## 许可
 
-Apache License 2.0。全文见 [LICENSE](LICENSE)，版权与来源说明见 [NOTICE](NOTICE)。`@deepseek-ai/dsh-tools` 是 peer dependency，由 DSH 运行时提供，不随本包分发。
+Apache License 2.0（Apache-2.0），Copyright 2026 The dsh-connect Authors。全文见 [LICENSE](LICENSE)，版权与来源说明见 [NOTICE](NOTICE)。`@deepseek-ai/dsh-tools` 是 peer dependency，由 DSH 运行时提供，不随本包分发。
