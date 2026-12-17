@@ -1,42 +1,47 @@
 /**
- * Connect 互联（DSH 侧）：同一插件包提供使用、通信、接收三个入口。
+ * DSH Connect 插件包：use 远程控制工具、comm EA2A 出站工具、receive EA2A 接收服务与 admin Key 管理。
  *
- * 入口由 cordis.patch.yml 的三行插入，config.mode 选择：
+ * 入口由 cordis.patch.yml 的四行插入，config.mode 选择：
  *   use     connect_control / connect_sessions：Connect remote-control
- *   comm    connect_comm：Connect EA2A 接收入口 POST /api/ea2a/message
- *   receive DSH 自建接收入口：POST /api/ea2a/message，接收 Connect 的 EA2A 出站（默认 3421）
+ *   comm    connect_comm：向任意 EA2A 终点发一条 Agent 消息
+ *   receive DSH 接收入口：POST /api/ea2a/message，按信封 to.sessionId 投给指定 DSH 会话
+ *   admin   本机 EA2A Key 管理页与 API
  *
- * 远程控制与通信工具没有配置固定的目标地址：每次调用必须传 baseUrl，由它指定该次请求的
- * Connect 实例根地址。三个入口各自通过 skills 服务注册使用说明（skill），模型据此知道
- * 如何调用工具、需要哪些参数、从哪里取得会话标识。
- *
- * 鉴权：远程控制 Key 从 config.keyEnv 读，通信 Key 从 config.commKeyEnv 读；令牌不写日志与错误。
- * 接收入口的 /api/ea2a/message 是 DSH 侧的路径，不是 Connect 的接口。Connect 对目标表
- * 的 baseUrl 原样 POST，不追加路径，所以目标表里要写完整 URL。
- * 依赖：@deepseek-ai/dsh-tools 由 DSH 运行时提供，列在 peerDependencies。
+ * 每次工具调用必须传 baseUrl，由它指定该次请求的根地址。远程控制与出站通信使用各自的环境变量
+ * 密钥（keyEnv / commKeyEnv）；接收入口使用持久化 EA2A Key 表（keyFile）；管理入口使用独立的
+ * adminKeyEnv。令牌不写日志与错误。
+ * 接收入口 /api/ea2a/message 是 DSH 侧的路径，不是 Connect 的接口。Connect 对目标表的 baseUrl
+ * 原样 POST，不追加路径，所以目标表里要写完整 URL。
  */
 
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import * as http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { resolveKeyFile } from './lib/ea2a-keys.js';
+import { applyAdmin } from './lib/admin.js';
+import { applyReceive } from './lib/receive.js';
 
 export const name = 'connect';
 export const inject = ['tools', 'skills'];
 
 const DEFAULT_KEY_ENV = 'CONNECT_REMOTE_KEY';
 const DEFAULT_COMM_KEY_ENV = 'CONNECT_COMM_KEY';
+const DEFAULT_ADMIN_KEY_ENV = 'CONNECT_ADMIN_KEY';
 const DEFAULT_TIMEOUT_MS = 15000;
-const MAX_ERROR_CHARS = 300;
 const DEFAULT_RECEIVE_HOST = '127.0.0.1';
 const DEFAULT_RECEIVE_PORT = 3421;
-const DEFAULT_RECEIVE_BODY_BYTES = 1048576;
-const DEFAULT_SEEN_LIMIT = 1000;
-const MODES = ['use', 'comm', 'receive'];
+const DEFAULT_ADMIN_PORT = 3422;
+const DEFAULT_BODY_BYTES = 1048576;
+const MODES = ['use', 'comm', 'receive', 'admin'];
 const EA2A_RECEIVE_PATH = '/api/ea2a/message';
-const EA2A_FIELDS = ['version', 'id', 'from', 'to', 'text', 'images', 'replyTo', 't'];
-const EA2A_FROM_FIELDS = ['instance', 'agent', 'name', 'about'];
 const EA2A_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
-const MAX_TEXT_CHARS = 64 * 1024;
+
+/** 每个 mode 接受哪些配置键；其他键报错，避免旧配置静默失效。 */
+const MODE_FIELDS = {
+  use: ['keyEnv', 'timeoutMs'],
+  comm: ['commKeyEnv', 'instanceName', 'timeoutMs'],
+  receive: ['listenHost', 'listenPort', 'maxBodyBytes', 'keyFile'],
+  admin: ['adminKeyEnv', 'listenHost', 'listenPort', 'maxBodyBytes', 'keyFile'],
+};
 
 /** 配置收窄：缺项用默认值，给了但形状不对的值原样报出来。 */
 function configOf(config) {
@@ -45,49 +50,70 @@ function configOf(config) {
   if (MODES.indexOf(mode) < 0) {
     throw new Error('connect config.mode must be one of ' + MODES.join(', ') + ', got ' + JSON.stringify(value.mode));
   }
-  // 目标地址是每次工具调用的参数，不是插件配置。旧配置里残留的字段直接拒绝，避免
-  // 看似固定到某个实例；旧写法不会被静默忽略。
-  for (const stale of ['baseUrl', 'commBaseUrl']) {
-    if (value[stale] !== undefined) {
-      throw new Error('connect config.' + stale + ' is no longer accepted; pass baseUrl on each tool call');
+  for (const key of Object.keys(value)) {
+    if (key === 'mode' || MODE_FIELDS[mode].indexOf(key) >= 0) continue;
+    if (key === 'baseUrl' || key === 'commBaseUrl') {
+      throw new Error('connect config.' + key + ' is no longer accepted; pass baseUrl on each tool call');
     }
+    if (mode === 'receive') {
+      if (key === 'sessionId') {
+        throw new Error('connect config.sessionId is no longer accepted; EA2A routes by the envelope to.sessionId');
+      }
+      if (key === 'provider' || key === 'model' || key === 'cwd') {
+        throw new Error('connect config.' + key + ' is no longer accepted; mode receive does not create sessions');
+      }
+      if (key === 'commKeyEnv') {
+        throw new Error('connect config.commKeyEnv is not used by mode receive; '
+          + 'incoming requests authenticate with the EA2A key table (keyFile)');
+      }
+    }
+    if (mode === 'comm' && (key === 'agentId' || key === 'agentName')) {
+      throw new Error('connect config.' + key + ' is no longer accepted; '
+        + 'connect_comm derives from.agent and from.name from the calling DSH session');
+    }
+    throw new Error('connect config.' + key + ' is not supported in mode ' + mode);
   }
-  const keyEnvOf = (raw, fallback, field) => {
-    const keyEnv = String(raw === undefined ? fallback : raw).trim();
-    if (!keyEnv) {
+  const envNameOf = (raw, fallback, field) => {
+    const envName = String(raw === undefined ? fallback : raw).trim();
+    if (!envName) {
       throw new Error('connect config.' + field + ' must be a non-empty string, got ' + JSON.stringify(raw));
     }
-    return keyEnv;
+    return envName;
   };
   const timeout = Number(value.timeoutMs);
-  const port = Number(value.listenPort);
-  const bodyBytes = Number(value.maxBodyBytes);
   const cfg = {
     mode,
-    keyEnv: keyEnvOf(value.keyEnv, DEFAULT_KEY_ENV, 'keyEnv'),
-    commKeyEnv: keyEnvOf(value.commKeyEnv, DEFAULT_COMM_KEY_ENV, 'commKeyEnv'),
     timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS,
-    // 自我标识：协议里未被软件补全的部分（实例名、Agent 标识与名称）；接收端按它标注来源
-    instanceName: value.instanceName === undefined ? 'dsh' : String(value.instanceName).trim() || 'dsh',
-    agentId: value.agentId === undefined ? '' : String(value.agentId).trim(),
-    agentName: value.agentName === undefined ? '' : String(value.agentName).trim(),
   };
-  if (mode === 'receive') {
+  if (mode === 'use') {
+    cfg.keyEnv = envNameOf(value.keyEnv, DEFAULT_KEY_ENV, 'keyEnv');
+  }
+  if (mode === 'comm') {
+    cfg.commKeyEnv = envNameOf(value.commKeyEnv, DEFAULT_COMM_KEY_ENV, 'commKeyEnv');
+    cfg.instanceName = value.instanceName === undefined ? 'dsh' : String(value.instanceName).trim() || 'dsh';
+  }
+  if (mode === 'receive' || mode === 'admin') {
     cfg.listenHost = String(value.listenHost === undefined ? DEFAULT_RECEIVE_HOST : value.listenHost).trim();
-    if (!cfg.listenHost) throw new Error('connect config.listenHost must be a non-empty string, got ' + JSON.stringify(value.listenHost));
-    cfg.listenPort = Number.isInteger(port) && port >= 0 && port <= 65535 ? port : DEFAULT_RECEIVE_PORT;
-    cfg.sessionId = String(value.sessionId === undefined ? 'dsh-connect-inbox' : value.sessionId).trim();
-    if (!cfg.sessionId) throw new Error('connect config.sessionId must be a non-empty string, got ' + JSON.stringify(value.sessionId));
-    cfg.maxBodyBytes = Number.isInteger(bodyBytes) && bodyBytes > 0 ? bodyBytes : DEFAULT_RECEIVE_BODY_BYTES;
-    cfg.seenLimit = DEFAULT_SEEN_LIMIT;
-    cfg.cwd = value.cwd === undefined ? '' : String(value.cwd).trim();
-    cfg.provider = value.provider === undefined ? '' : String(value.provider).trim();
-    cfg.model = value.model === undefined ? '' : String(value.model).trim();
+    if (!cfg.listenHost) {
+      throw new Error('connect config.listenHost must be a non-empty string, got ' + JSON.stringify(value.listenHost));
+    }
+    const port = Number(value.listenPort);
+    const fallbackPort = mode === 'admin' ? DEFAULT_ADMIN_PORT : DEFAULT_RECEIVE_PORT;
+    cfg.listenPort = Number.isInteger(port) && port >= 0 && port <= 65535 ? port : fallbackPort;
+    const bodyBytes = Number(value.maxBodyBytes);
+    cfg.maxBodyBytes = Number.isInteger(bodyBytes) && bodyBytes > 0 ? bodyBytes : DEFAULT_BODY_BYTES;
+    if (value.keyFile !== undefined && (typeof value.keyFile !== 'string' || !value.keyFile.trim())) {
+      throw new Error('connect config.keyFile must be a non-empty string, got ' + JSON.stringify(value.keyFile));
+    }
+    cfg.keyFile = resolveKeyFile(value.keyFile);
+    if (mode === 'admin') {
+      cfg.adminKeyEnv = envNameOf(value.adminKeyEnv, DEFAULT_ADMIN_KEY_ENV, 'adminKeyEnv');
+    }
   }
   return cfg;
 }
 
-/** 一次工具调用指定的 Connect 实例根地址：每次必填、逐次校验，不用配置里的固定地址。 */
+/** 一次工具调用指定的根地址：每次必填、逐次校验，不用配置里的固定地址。 */
 function baseUrlOf(raw, tool) {
   const text = String(raw === undefined || raw === null ? '' : raw).trim();
   if (!text) throw new Error(tool + ' needs a non-empty baseUrl, for example http://127.0.0.1:3399');
@@ -128,61 +154,86 @@ const CONNECT_CONTROL_SKILL = {
 
 const CONNECT_COMM_SKILL = {
   name: 'connect-ea2a-outbound',
-  description: 'Connect EA2A outbound: send an Agent message to one Connect session with connect_comm, with a per-call baseUrl and an EA2A v1 envelope.',
-  whenToUse: '当需要以本 DSH 实例的身份向一个 Connect 实例的指定会话投递 Agent 消息时使用。',
+  description: 'EA2A outbound: send one Agent message to any EA2A v1 endpoint with connect_comm; baseUrl is required on each call. The source is the calling DSH session.',
+  whenToUse: '当需要向 Connect 实例、本 DSH 接收入口或其他 EA2A 软件的指定会话投递 Agent 消息时使用。',
   source: 'bundled',
   content: [
-    '# Connect EA2A outbound messages',
+    '# EA2A outbound messages',
     '',
-    'connect_comm 通过 Connect remote-comm 的 EA2A v1 接口，把一个 Agent 消息投到指定的 Connect 会话。',
-    '没有配置固定的目标地址：每次调用必须传 baseUrl，它是那一个 Connect 实例 remote-comm 接口的根地址，',
-    '例如 http://127.0.0.1:3400；工具自己请求 {baseUrl}/api/ea2a/message。',
+    'connect_comm 向任意 EA2A v1 接收端点发送一条 Agent 消息：可以是 Connect remote-comm、',
+    '本 DSH 的接收入口或别的软件。',
+    '没有固定目标地址：每次调用必须传 baseUrl，它是接收端的根地址（包含协议、主机与端口，不带 /api/... 路径），',
+    '工具请求 {baseUrl}/api/ea2a/message。Connect remote-comm 的根地址例如 http://127.0.0.1:3400；',
+    '本 DSH 接收入口的根地址例如 http://127.0.0.1:3421。',
     '',
     '调用：connect_comm({ baseUrl, sessionId, text, images, about, replyTo, id })',
-    '- sessionId：接收的 Connect 会话标识（可先 connect_sessions 取得，或由用户给出）。',
-    '- text 与 images 至少有一项非空。images 是 { name, mime, dataUrl } 数组，dataUrl 用 data: URL。',
-    '- about：可选的一句话自述，写入 from.about；replyTo：可选，被回复的先前消息 id。',
-    '- id：可选的信封标识。省略时工具每次生成新 id；同一条消息重试且结果未知时，传同一个 id，',
-    '  Connect 会对重复的 id 回 duplicate:true，不再投递第二次。',
+    '- sessionId：目标端会话标识，写入 to.sessionId。',
+    '- text 与 images 至少一项非空。text 最长 65536 字符；images 是 { name?, mime, dataUrl } 数组，',
+    '  dataUrl 用 data:<mime>;base64,<数据> 形式；图片上限由接收端校验。',
+    '- about：可选的自述，写入 from.about；replyTo：可选，被回复的先前消息 id。',
+    '- id：可选的信封标识。省略时工具每次生成新 id。同一条消息结果未知而重试时，传同一个 id；',
+    '  接收端按 Key、from.instance、from.agent、to.sessionId 与 id 去重，重复回 200 与 duplicate:true，不再投递。',
     '',
-    'from.instance / from.agent / from.name 由插件配置（instanceName / agentId / agentName）填充，',
-    'to 永远只有 { sessionId }。鉴权用插件配置的 commKeyEnv 环境变量里的 EA2A Key，参数里不要传密钥。',
-    '该 Key 的会话范围必须能到达目标会话；收到的消息在 Connect 会话里显示为来自本 DSH 实例的外部 Agent 消息。',
-    '回执带 ok、id 与 Connect 的 HTTP status（202 受理，200 duplicate）；非 2xx 会抛以 "Connect HTTP" 开头的错误。',
+    'from 自动取当前调用会话：from.instance 是插件配置 instanceName，from.agent 是当前 DSH 会话 ID，',
+    'from.name 是该会话的当前标题（取不到时为会话 ID），from.about 取 about 参数。to 只有 { sessionId }。',
+    '必须在 DSH Agent 的调用上下文里使用；拿不到调用会话时工具会拒绝发送。',
+    '鉴权用插件配置的 commKeyEnv 环境变量里的 EA2A Key，参数里不要传密钥。',
+    '发给别的软件时，接收端要接受这个 Key 且允许目标会话。',
+    '发给本 DSH 时，commKeyEnv 的令牌必须是本 DSH EA2A Key 表内已启用且范围允许该会话的 Key；',
+    '仍然走同一个 HTTP 接口，不做本地绕过。',
+    '请求头带 Idempotency-Key: <id>。',
+    '回执合并接收端响应与 HTTP status，含 ok、id、sessionId、accepted、duplicate 等字段；202 表示已受理，',
+    '200 duplicate 表示此前已投递。非 2xx 会抛以 "Connect HTTP <status> on POST /api/ea2a/message" 开头的错误；',
+    '先读错误再决定是否重试，超时后不要盲目重发同一条消息。',
   ].join('\n'),
 };
 
 const CONNECT_RECEIVE_SKILL = {
   name: 'connect-ea2a-inbox',
-  description: 'Connect EA2A inbound: explain the DSH-side HTTP endpoint that receives Connect outbound messages and how to configure the Connect target.',
-  whenToUse: '当用户要让 Connect 实例向本 DSH 实例投递 EA2A 消息、或排查连接目标地址时使用。',
+  description: 'EA2A inbound on DSH: POST /api/ea2a/message accepts EA2A v1 envelopes for any existing DSH session through to.sessionId, authenticated by the DSH EA2A key table.',
+  whenToUse: '当用户要让别的软件或另一个 DSH 会话向本 DSH 的某个会话投递 EA2A 消息、排查连接目标地址或 EA2A Key 时使用。',
   source: 'bundled',
   content: [
-    '# Receiving Connect EA2A messages (DSH side)',
+    '# Receiving EA2A messages (DSH side)',
     '',
     'mode: receive 在 DSH 进程里起一个 HTTP 服务，不需要 Agent 调用工具：',
-    '  GET  /api/health                  回 { ok, service: "connect-receive", sessionId }',
-    '  POST /api/ea2a/message            校验 EA2A v1 信封并注入配置的 DSH 会话',
-    '默认监听 127.0.0.1:3421，默认注入 DSH 会话 dsh-connect-inbox。',
+    '  GET  /api/health          回 { ok, service: "connect-receive", sessionId: null, routing: "to.sessionId" }',
+    '  POST /api/ea2a/message    校验 EA2A v1 信封并投给 to.sessionId 指定的 DSH 会话',
+    '默认监听 127.0.0.1:3421。没有固定 inbox：to.sessionId 指向哪个已存在的 DSH 会话，消息就投到哪里。',
     '',
-    '在 Connect 仓库的 data/remote-comm/targets.json 里加一个目标：',
-    '  { "id": "dsh-receiver", "name": "DSH receiver",',
-    '    "baseUrl": "http://127.0.0.1:3421/api/ea2a/message",',
-    '    "keyEnv": "DSH_RECEIVE_TOKEN", "enabled": true }',
-    'Connect 会原样 POST 到目标行的 baseUrl，不追加路径，所以 baseUrl 要写完整路径。',
-    '目标行的 keyEnv 是 Connect 进程里的环境变量名，它的值必须等于 DSH 进程里 commKeyEnv 的值；',
-    '也可用 keyFile。请求头带 Authorization: Bearer <通信 Key>、Content-Type: application/json 与 Idempotency-Key: <id>。',
+    'to.sessionId 必须是 1–128 字符的 [A-Za-z0-9._-]，不能是 "." 或 ".."。已有活 Agent 直接使用；',
+    '已持久化但离线的会话按 DSH 的普通会话恢复策略恢复；不创建新会话；不存在回 404。',
+    '投递是一条 user 角色消息并唤醒该会话，正文以 [外部 Agent <来源标注>] 开头；',
+    'text 与 images 至少一项非空，images 会转成 DSH 图像附件（attachments 支持的图片类型，',
+    '最多 10 条、单条 2 MiB、合计 8 MiB）。',
+    '',
+    '鉴权：Authorization: Bearer <EA2A Key>。Key 来自同包 EA2A Key 表，不是 commKeyEnv。',
+    'admin 入口的本地管理页默认是 http://127.0.0.1:3422/，用来创建、改名、调整会话范围、启停和删除 Key；',
+    '令牌只在创建时显示一次，文件只存摘要。Key 停用或不允许目标会话回 403；令牌不对回 401；',
+    '会话范围判定在检查会话是否存在之前。',
+    '',
+    'Connect 发送方：在 Connect 的 data/remote-comm/targets.json 加目标，baseUrl 写完整 URL',
+    'http://127.0.0.1:3421/api/ea2a/message（Connect 原样 POST，不追加路径），keyEnv 或 keyFile 提供上面的 Key',
+    '（keyEnv 是 Connect 进程里的环境变量名，其值是上面的 EA2A Key 令牌）；',
+    '也可以从 Connect 的 remote-send 或别的 EA2A 发送端发送，to 写 { sessionId: "<DSH 会话 ID>" }。',
+    'DSH 自己发送：用 connect_comm，baseUrl 填 DSH 接收入口的根地址（如 http://127.0.0.1:3421），',
+    'sessionId 填目标 DSH 会话 ID；commKeyEnv 里的令牌必须是本 DSH Key 表内启用且允许目标会话的 Key。',
     '',
     '信封：{ version: 1, id, from?, to: { sessionId }, text, images?, replyTo?, t? }。',
-    'to.sessionId 必须等于本入口配置的 sessionId。成功回 202，重复 id 回 200 duplicate（不再注入），',
-    '坏 Key 回 401，媒体类型不是 application/json 回 415，信封字段不合规回 400。',
-    '收到后文本以一条 DSH 用户消息注入配置的 DSH 会话，并以 [外部 Agent <来源>] 开头标注来源。',
-    '这项接收能力是 DSH 侧的监听入口，不是 Connect 的 /api/ea2a/message 路由；Connect 侧用 remote-send 工具，',
-    '目标填上面的 id，to 写 { sessionId: "<DSH 的 sessionId>" }，text 写正文。',
+    'version 只接受 1；id 为 1–200 字符 [A-Za-z0-9._:-]；from 只接受 instance、agent、name、about；',
+    'to 只接受 sessionId；未知字段与 from.address 回 400；text 最长 65536 字符；from 字段长度上限为',
+    'instance 128、agent 128、name 200、about 300；replyTo 最长 200。from 可省略；没有 agent 时来源标为未知外部 Agent。',
+    'Idempotency-Key 可省略，给了必须等于 id。去重键由 Key id、from.instance、from.agent、to.sessionId 与 id 组成；',
+    '同一键重复回 200 { ok: true, accepted: false, duplicate: true, id } 且不再次注入；',
+    '首次成功回 202 { ok: true, accepted: true, id, sessionId }。去重表在内存中，最多 1000 条，进程重启清空；',
+    '首投失败不记入去重。',
+    '状态码：401 无效或缺失令牌；403 Key 停用或超出会话范围；404 会话不存在；409 会话忙或另一个写者持有；',
+    '400 信封、媒体类型或幂等头不合规；413 请求体过大；415 非 JSON；405 方法不允许。',
+    '错误正文为 { ok: false, code, error }。',
   ].join('\n'),
 };
 
-/** 每个入口附一份自己的 skill：说明如何调用该入口的工具（接收端说明如何配置对端）。 */
+/** 每个入口附一份自己的 skill：说明如何调用该入口的工具或接收入口。 */
 function registerSkill(ctx, skill) {
   ctx.effect(() => ctx.skills.register(skill));
 }
@@ -221,7 +272,7 @@ async function request(url, cfg, method, path, body, signal, envName, extraHeade
       data = null;
     }
     if (!res.ok) {
-      const reason = data && data.error ? String(data.error) : String(text || '').slice(0, MAX_ERROR_CHARS);
+      const reason = data && data.error ? String(data.error) : String(text || '').slice(0, 300);
       throw new Error('Connect HTTP ' + res.status + ' on ' + method + ' ' + path + ': ' + reason);
     }
     return { status: res.status, data };
@@ -333,7 +384,7 @@ function applyUse(ctx, cfg) {
     presentCall(args) {
       return {
         card: 'generic',
-        kind: 'write',
+        kind: 'other',
         title: 'Connect: ' + String(args.action || 'session') + ' ' + String(args.sessionId || ''),
       };
     },
@@ -360,21 +411,21 @@ function applyUse(ctx, cfg) {
   }));
 }
 
-/** 通信入口：EA2A Key 授权，按 Connect remote-comm 的 EA2A v1 信封投递到指定会话。 */
+/** 通信入口：EA2A Key 授权，按 EA2A v1 信封发往任意终点。 */
 function applyComm(ctx, cfg) {
   ctx.tools.register(defineTool({
     name: 'connect_comm',
-    description: 'Send one Agent message from this DSH instance to a session of a Connect instance through the Connect EA2A interface (POST /api/ea2a/message, envelope version 1). Pass baseUrl, the root URL of that Connect remote-comm interface (for example http://127.0.0.1:3400), on every call; there is no configured target. sessionId names the receiving Connect session; text and images are the content (at least one is required); about is your own optional self description; replyTo is an optional earlier message id; id is optional and lets a retry reuse the same envelope id. The request carries Authorization: Bearer <communication key> and Idempotency-Key equal to the envelope id; the source is this DSH instance.',
+    description: 'Send one EA2A v1 Agent message from the calling DSH session to any EA2A endpoint: a Connect instance, the DSH receive endpoint, or another software. Pass baseUrl, the root URL of the receiving endpoint (for example http://127.0.0.1:3400 for Connect remote-comm, or http://127.0.0.1:3421 for the DSH receive endpoint), on every call; the tool posts to {baseUrl}/api/ea2a/message and there is no configured fallback. sessionId names the receiving session. text and images are the content (at least one is required); about is your optional self description; replyTo is an optional earlier message id; id is optional and lets a retry reuse the same envelope id. The request carries Authorization: Bearer <the EA2A key in commKeyEnv> and Idempotency-Key equal to the envelope id. from.agent and from.name are the calling DSH session id and title; from.instance is configured.',
     parameters: {
       baseUrl: {
         type: 'string',
         required: true,
-        description: 'Root URL of the Connect remote-comm interface for this call, for example http://127.0.0.1:3400. The tool posts to {baseUrl}/api/ea2a/message; there is no configured fallback.',
+        description: 'Root URL of the receiving EA2A endpoint for this call, for example http://127.0.0.1:3400 (Connect remote-comm) or http://127.0.0.1:3421 (DSH receive). The tool posts to {baseUrl}/api/ea2a/message; there is no configured fallback.',
       },
       sessionId: {
         type: 'string',
         required: true,
-        description: 'Receiving session id on the Connect instance',
+        description: 'Receiving session id on the target endpoint, written to to.sessionId',
       },
       text: {
         type: 'string',
@@ -382,11 +433,11 @@ function applyComm(ctx, cfg) {
       },
       images: {
         type: 'json',
-        description: 'Optional image list, each {name, mime, dataUrl}',
+        description: 'Optional image list, each {name?, mime, dataUrl}; the receiver validates count, size and mime',
       },
       about: {
         type: 'string',
-        description: 'Optional one-line self description shown to the receiver as from.about',
+        description: 'Optional one-line self description written to from.about',
       },
       replyTo: {
         type: 'string',
@@ -398,8 +449,15 @@ function applyComm(ctx, cfg) {
       },
     },
     output: outputOf(),
-    execute(args, exec) {
+    async execute(args, exec) {
       const baseUrl = baseUrlOf(args.baseUrl, 'connect_comm');
+      const agent = exec && exec.agent;
+      const session = agent && agent.session;
+      const fromSessionId = session && session.id ? String(session.id) : (agent && agent.id ? String(agent.id) : '');
+      if (!fromSessionId) {
+        throw new Error('connect_comm needs the calling DSH session; use it from a DSH Agent turn'
+          + ' (the execution context carries no agent/session id)');
+      }
       const givenId = args.id === undefined || args.id === null ? '' : String(args.id).trim();
       if (givenId && !EA2A_ID_RE.test(givenId)) {
         throw new Error('connect_comm id must be 1-200 characters of [A-Za-z0-9._:-], got ' + JSON.stringify(args.id));
@@ -418,9 +476,20 @@ function applyComm(ctx, cfg) {
       if (!text.trim() && !(images && images.length)) {
         throw new Error('connect_comm needs text or images');
       }
-      const from = { instance: cfg.instanceName };
-      if (cfg.agentId) from.agent = cfg.agentId;
-      if (cfg.agentName) from.name = cfg.agentName;
+      let title = '';
+      const query = ctx.get('sessionQuery');
+      if (query && typeof query.readTitle === 'function') {
+        try {
+          const snapshot = await query.readTitle(fromSessionId);
+          title = snapshot && typeof snapshot.title === 'string' ? snapshot.title.trim() : '';
+        } catch (error) {
+          if (ctx.logger && typeof ctx.logger.warn === 'function') {
+            ctx.logger.warn('connect_comm could not read the calling session title: '
+              + String((error && error.message) || error));
+          }
+        }
+      }
+      const from = { instance: cfg.instanceName, agent: fromSessionId, name: title || fromSessionId };
       const about = args.about === undefined ? '' : String(args.about).trim();
       if (about) from.about = about;
       const body = {
@@ -439,342 +508,16 @@ function applyComm(ctx, cfg) {
       }).then((res) => Object.assign({ ok: true, id }, res.data || {}, { status: res.status }));
     },
     presentCall(args) {
-      return { card: 'generic', kind: 'write', title: 'Message Connect session ' + String(args.sessionId || '') };
+      return { card: 'generic', kind: 'other', title: 'EA2A message to ' + String(args.sessionId || '') };
     },
   }));
-}
-
-/** 常量时间比较，长度不同直接不相等。 */
-function sameToken(expected, actual) {
-  const left = Buffer.from(String(expected || ''));
-  const right = Buffer.from(String(actual || ''));
-  if (left.length !== right.length) return false;
-  return timingSafeEqual(left, right);
-}
-
-/** EA2A 的 JSON 媒体类型：application/json，可带 charset=utf-8。 */
-function isJsonContentType(value) {
-  const raw = String(value || '').trim().toLowerCase();
-  const parts = raw.split(';');
-  if (parts[0].trim() !== 'application/json') return false;
-  for (const part of parts.slice(1)) {
-    const text = part.trim();
-    if (!text) continue;
-    const at = text.indexOf('=');
-    if (at < 0) return false;
-    if (text.slice(0, at).trim() !== 'charset') return false;
-    let charset = text.slice(at + 1).trim();
-    if (charset.length >= 2 && charset.startsWith('"') && charset.endsWith('"')) {
-      charset = charset.slice(1, -1).trim();
-    }
-    if (charset !== 'utf-8' && charset !== 'utf8') return false;
-  }
-  return true;
-}
-
-/** 接收入口的 EA2A v1 信封校验：to.sessionId 必须等于配置的 DSH 会话。 */
-function receiveEnvelopeOf(body, sessionId) {
-  const fail = (message) => {
-    throw Object.assign(new Error(message), { status: 400, code: 'invalid_envelope' });
-  };
-  if (!body || typeof body !== 'object' || Array.isArray(body)) fail('request body must be a JSON object');
-  for (const field of Object.keys(body)) {
-    if (EA2A_FIELDS.indexOf(field) < 0) fail('unknown field: ' + field);
-  }
-  if (body.version !== 1) fail('version must be 1, got ' + JSON.stringify(body.version));
-  if (typeof body.id !== 'string' || !EA2A_ID_RE.test(body.id)) {
-    fail('id must be 1-200 characters of [A-Za-z0-9._:-], got ' + JSON.stringify(body.id));
-  }
-  const to = body.to;
-  if (!to || typeof to !== 'object' || Array.isArray(to)) fail('to must be an object with sessionId');
-  for (const field of Object.keys(to)) {
-    if (field !== 'sessionId') fail('to.' + field + ' is not supported; EA2A addresses sessions with to.sessionId');
-  }
-  if (to.sessionId !== sessionId) {
-    fail('to.sessionId must equal the receive sessionId ' + JSON.stringify(sessionId)
-      + ', got ' + JSON.stringify(to.sessionId));
-  }
-  const text = body.text === undefined ? '' : body.text;
-  if (typeof text !== 'string') fail('text must be a string, got ' + JSON.stringify(text));
-  if (!text.trim()) fail('text must be a non-empty string');
-  if (text.length > MAX_TEXT_CHARS) fail('text must be at most ' + MAX_TEXT_CHARS + ' characters, got ' + text.length);
-  if (body.replyTo !== undefined && (typeof body.replyTo !== 'string' || body.replyTo.length > 200)) {
-    fail('replyTo must be a string of at most 200 characters');
-  }
-  if (body.t !== undefined && typeof body.t !== 'string') fail('t must be a string');
-  if (body.images !== undefined && !Array.isArray(body.images)) fail('images must be an array');
-  const from = body.from === undefined || body.from === null ? {} : body.from;
-  if (typeof from !== 'object' || Array.isArray(from)) fail('from must be an object');
-  for (const field of Object.keys(from)) {
-    if (EA2A_FROM_FIELDS.indexOf(field) < 0) {
-      fail(field === 'address' ? 'from.address is not an EA2A v1 field' : 'unknown field: from.' + field);
-    }
-  }
-  const instance = from.instance === undefined ? 'unknown' : from.instance;
-  if (typeof instance !== 'string' || instance.length > 128) fail('from.instance must be a string of at most 128 characters');
-  const agent = from.agent === undefined ? '' : from.agent;
-  if (typeof agent !== 'string' || agent.length > 128) fail('from.agent must be a string of at most 128 characters');
-  const name = from.name === undefined ? '' : from.name;
-  if (typeof name !== 'string' || name.length > 200) fail('from.name must be a string of at most 200 characters');
-  const about = from.about === undefined ? '' : from.about;
-  if (typeof about !== 'string' || about.length > 300) fail('from.about must be a string of at most 300 characters');
-  return {
-    id: body.id,
-    text,
-    from: { instance: instance.trim() || 'unknown', agent: agent.trim(), name: name.trim(), about: about.trim() },
-  };
-}
-
-/** 注入正文里的来源标注；缺 agent 时按 EA2A 的未知外部 Agent 标注。 */
-function sourceLabelOf(from) {
-  const instance = from.instance || 'unknown';
-  const agent = from.agent || '';
-  if (!agent) return instance + '/unknown (未知的外部 Agent)' + (from.about ? ': ' + from.about : '');
-  let label = instance + '/' + agent;
-  if (from.name && from.name !== agent) label += ' (' + from.name + ')';
-  if (from.about) label += ': ' + from.about;
-  return label;
-}
-
-/** 接收入口：回环 HTTP 端口，校验 EA2A 信封与幂等，把消息注入配置的 DSH 会话。 */
-function applyReceive(ctx, cfg) {
-  const seen = new Map();
-  const inflight = new Map();
-  let handle = null;
-  let creating = null;
-
-  /** 取目标 Agent：已有活 Agent 直接用；没有就按 DSH 默认模型新建一个。 */
-  const ensureAgent = async () => {
-    const agents = ctx.get('agents');
-    if (!agents) throw new Error('DSH agents service is not available');
-    const live = agents.get(cfg.sessionId);
-    if (live) return live;
-    if (creating) return creating;
-    const selection = (ctx.get('agentDefaultModel') && typeof ctx.get('agentDefaultModel').currentSelection === 'function')
-      ? ctx.get('agentDefaultModel').currentSelection() : null;
-    const provider = cfg.provider || (selection && selection.provider);
-    const model = cfg.model || (selection && selection.model);
-    if (!provider || !model) throw new Error('no model selection for receive session; configure agentDefaultModel or receive.provider/model');
-    const options = { provider, model };
-    if (selection && selection.reasoningEffort && !cfg.provider) options.reasoningEffort = selection.reasoningEffort;
-    // 持久会话已存在时 create 会报 already exists：先按持久会话恢复，恢复不到再新建。
-    const resume = async () => {
-      if (typeof agents.resume !== 'function' || ctx.get('sessionQuery') === undefined) return null;
-      const resumed = await agents.resume({ resumeSessionId: cfg.sessionId, agentOptions: options });
-      handle = resumed;
-      return resumed.agent;
-    };
-    creating = (async () => {
-      try {
-        const resumed = await resume();
-        if (resumed) return resumed;
-      } catch (error) {
-        if (!/SESSION_QUERY_SESSION_NOT_FOUND|session .*not found/i.test(String((error && error.message) || error))) throw error;
-      }
-      try {
-        const created = await agents.create({
-          sessionId: cfg.sessionId,
-          meta: { cwd: cfg.cwd || process.cwd() },
-          agentOptions: options,
-        });
-        handle = created;
-        return created.agent;
-      } catch (error) {
-        if (!/already exists/i.test(String((error && error.message) || error))) throw error;
-        const resumed = await resume();
-        if (!resumed) throw error;
-        return resumed;
-      }
-    })().finally(() => { creating = null; });
-    return creating;
-  };
-
-  const readBody = (req) => new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on('data', (chunk) => {
-      size += chunk.length;
-      if (size > cfg.maxBodyBytes) {
-        reject(Object.assign(new Error('request body exceeds ' + cfg.maxBodyBytes + ' bytes'),
-          { status: 413, code: 'payload_too_large' }));
-        req.removeAllListeners('data');
-        req.resume();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
-  });
-
-  const send = (res, status, body) => {
-    const text = JSON.stringify(body);
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'content-length': Buffer.byteLength(text),
-      'cache-control': 'no-store',
-      'x-content-type-options': 'nosniff',
-    });
-    res.end(text);
-  };
-
-  const rememberSeen = (id) => {
-    seen.delete(id);
-    seen.set(id, Date.now());
-    while (seen.size > cfg.seenLimit) seen.delete(seen.keys().next().value);
-  };
-
-  const inject = async (envelope) => {
-    let agent;
-    try {
-      agent = await ensureAgent();
-    } catch (error) {
-      throw Object.assign(new Error(String((error && error.message) || error)),
-        { status: 503, code: 'session_unavailable' });
-    }
-    const source = sourceLabelOf(envelope.from);
-    const content = '[外部 Agent ' + source + '] ' + envelope.text;
-    try {
-      // DSH 的会话注入入口：带标识的用户角色消息进入会话信箱并唤醒一轮
-      await agent.followup({
-        id: randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text: content }],
-        source: { kind: 'user' },
-      });
-    } catch (error) {
-      throw Object.assign(new Error(String((error && error.message) || error)),
-        { status: 500, code: 'inject_failed' });
-    }
-    rememberSeen(envelope.id);
-    ctx.logger.info('connect receive injected: id=' + envelope.id + ' sessionId=' + cfg.sessionId + ' from=' + source);
-  };
-
-  const duplicateOf = (id) => ({ ok: true, accepted: false, duplicate: true, id });
-
-  const handleInbound = async (req, res) => {
-    let token;
-    try {
-      token = tokenOf(cfg.commKeyEnv);
-    } catch (error) {
-      send(res, 503, { ok: false, code: 'key_missing', error: String(error.message || error) });
-      return;
-    }
-    const bearer = /^Bearer (\S+)$/.exec(String(req.headers.authorization || '').trim());
-    const offered = bearer ? bearer[1] : '';
-    if (!sameToken(token, offered)) {
-      send(res, 401, { ok: false, code: 'unauthorized', error: 'unauthorized: missing or invalid communication key' });
-      return;
-    }
-    if (!isJsonContentType(req.headers['content-type'])) {
-      send(res, 415, { ok: false, code: 'unsupported_media_type', error: 'content-type must be application/json' });
-      return;
-    }
-    let body;
-    try {
-      body = await readBody(req);
-    } catch (error) {
-      send(res, error && error.status ? error.status : 400, {
-        ok: false,
-        code: (error && error.code) || 'request_failed',
-        error: String((error && error.message) || error),
-      });
-      return;
-    }
-    let envelope;
-    try {
-      envelope = JSON.parse(body || '{}');
-    } catch (error) {
-      send(res, 400, { ok: false, code: 'invalid_json', error: 'invalid JSON body' });
-      return;
-    }
-    try {
-      envelope = receiveEnvelopeOf(envelope, cfg.sessionId);
-    } catch (error) {
-      send(res, error.status || 400, {
-        ok: false, code: error.code || 'invalid_envelope', error: String((error && error.message) || error),
-      });
-      return;
-    }
-    const headerId = String(req.headers['idempotency-key'] || '').trim();
-    if (headerId && headerId !== envelope.id) {
-      send(res, 400, { ok: false, code: 'idempotency_mismatch', error: 'Idempotency-Key must equal envelope.id' });
-      return;
-    }
-    for (;;) {
-      if (seen.has(envelope.id)) { send(res, 200, duplicateOf(envelope.id)); return; }
-      const pending = inflight.get(envelope.id);
-      if (pending) {
-        try { await pending; } catch (error) { /* 首投失败：本次请求继续重新投递 */ }
-        if (seen.has(envelope.id)) { send(res, 200, duplicateOf(envelope.id)); return; }
-        continue;
-      }
-      const job = inject(envelope);
-      inflight.set(envelope.id, job);
-      try {
-        await job;
-      } catch (error) {
-        send(res, error.status || 500, {
-          ok: false, code: error.code || 'inject_failed', error: String((error && error.message) || error),
-        });
-        return;
-      } finally {
-        if (inflight.get(envelope.id) === job) inflight.delete(envelope.id);
-      }
-      send(res, 202, { ok: true, accepted: true, id: envelope.id, sessionId: cfg.sessionId });
-      return;
-    }
-  };
-
-  const server = http.createServer((req, res) => {
-    const pathname = String((req.url || '').split('?')[0]);
-    if (req.method === 'GET' && pathname === '/api/health') {
-      send(res, 200, { ok: true, service: 'connect-receive', sessionId: cfg.sessionId });
-      return;
-    }
-    if (pathname !== EA2A_RECEIVE_PATH) {
-      send(res, 404, { ok: false, code: 'not_found', error: 'not found' });
-      return;
-    }
-    if (req.method !== 'POST') {
-      res.setHeader('allow', 'POST');
-      send(res, 405, {
-        ok: false,
-        code: 'method_not_allowed',
-        error: 'method ' + String(req.method || '') + ' not allowed; expected POST',
-      });
-      return;
-    }
-    handleInbound(req, res).catch((error) => {
-      const status = error && error.status ? error.status : 500;
-      send(res, status, {
-        ok: false,
-        code: (error && error.code) || 'request_failed',
-        error: String((error && error.message) || error),
-      });
-    });
-  });
-  server.maxConnections = 128;
-  server.headersTimeout = 10000;
-  server.requestTimeout = 30000;
-  ctx.effect(() => () => {
-    try { server.close(); } catch (error) { /* 没起来 */ }
-    if (handle) handle.dispose().catch(() => {});
-  });
-  server.listen(cfg.listenPort, cfg.listenHost, () => {
-    const address = server.address();
-    const boundPort = address && typeof address === 'object' ? address.port : cfg.listenPort;
-    ctx.logger.info('connect receive listening: host=' + cfg.listenHost + ' port=' + boundPort + ' sessionId=' + cfg.sessionId);
-  });
-  server.on('error', (error) => {
-    ctx.logger.warn('connect receive server failed: ' + String((error && error.message) || error));
-  });
 }
 
 export function apply(ctx, config) {
   const cfg = configOf(config);
   if (cfg.mode === 'comm') { registerSkill(ctx, CONNECT_COMM_SKILL); applyComm(ctx, cfg); return; }
   if (cfg.mode === 'receive') { registerSkill(ctx, CONNECT_RECEIVE_SKILL); applyReceive(ctx, cfg); return; }
+  if (cfg.mode === 'admin') { applyAdmin(ctx, cfg); return; }
   registerSkill(ctx, CONNECT_CONTROL_SKILL);
   applyUse(ctx, cfg);
 }

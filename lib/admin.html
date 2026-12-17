@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSH Connect EA2A Key 管理</title>
+<style>
+  :root { color-scheme: light dark; --line: #8886; --muted: #73777f; --accent: #2f6fdb; --bad: #c0342b; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; font: 14px/1.5 system-ui, "Segoe UI", sans-serif; background: #f6f7f9; color: #1c1e21; }
+  @media (prefers-color-scheme: dark) { body { background: #16181c; color: #e6e8eb; } }
+  main { max-width: 1100px; margin: 0 auto; }
+  h1 { font-size: 21px; margin: 0 0 8px; }
+  h2 { font-size: 17px; margin: 0; }
+  h3 { font-size: 14px; margin: 0 0 8px; }
+  p { margin: 8px 0; }
+  code, pre { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .hint { color: var(--muted); }
+  section { background: Canvas; border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin: 14px 0; }
+  label { display: block; margin: 8px 0; }
+  input, select, textarea { font: inherit; padding: 6px 8px; border: 1px solid #8886; border-radius: 5px; background: Canvas; color: inherit; max-width: 100%; }
+  input[type=password], input[type=text], textarea { width: 100%; }
+  select { min-width: 220px; }
+  button { font: inherit; padding: 6px 12px; border: 1px solid #8886; border-radius: 5px; background: Canvas; color: inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: white; border-color: var(--accent); }
+  button.danger { color: var(--bad); }
+  button.small { padding: 3px 8px; font-size: 12px; }
+  .row { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+  .row > label { flex: 1 1 180px; margin: 4px 0; }
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .tableWrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; min-width: 900px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; white-space: nowrap; }
+  td.actions { white-space: nowrap; }
+  td.actions button { margin-right: 4px; }
+  .id { word-break: break-all; }
+  .muted { color: var(--muted); }
+  .state { display: inline-block; padding: 1px 7px; border-radius: 9px; border: 1px solid var(--line); font-size: 12px; }
+  .state.on { color: #186a3b; border-color: #186a3b; }
+  .state.off { color: var(--bad); border-color: var(--bad); }
+  #status { min-height: 22px; font-weight: 500; white-space: pre-wrap; }
+  #status.error { color: var(--bad); }
+  #status.ok { color: #186a3b; }
+  .tokenBox { border: 1px solid #d29a2f; background: #fff8dc; color: #2b2110; border-radius: 7px; padding: 12px; margin: 12px 0; }
+  .tokenBox code { display: block; word-break: break-all; padding: 8px; background: #ffffffcc; border-radius: 4px; margin: 8px 0; user-select: all; }
+  details summary { cursor: pointer; }
+  dialog { border: 1px solid var(--line); border-radius: 8px; padding: 18px; width: min(520px, 92vw); color: CanvasText; background: Canvas; }
+  dialog::backdrop { background: #0007; }
+  .dialogActions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>DSH Connect EA2A Key 管理</h1>
+  <p class="hint">本页默认只监听本机回环地址。管理令牌来自 DSH 进程的环境变量（默认 <code>CONNECT_ADMIN_KEY</code>），只保存在当前页面会话中，不写入磁盘。管理令牌与 EA2A Key 互不通用。</p>
+
+  <section>
+    <div class="row">
+      <label>管理令牌
+        <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="CONNECT_ADMIN_KEY 的值">
+      </label>
+      <button id="connectBtn" class="primary">连接</button>
+      <button id="forgetBtn">清除令牌</button>
+    </div>
+  </section>
+
+  <div id="status" role="status" aria-live="polite"></div>
+
+  <section id="mainPanel" hidden>
+    <div class="toolbar">
+      <h2>EA2A Keys</h2>
+      <button id="reloadBtn">刷新</button>
+    </div>
+
+    <details>
+      <summary>新建 EA2A Key</summary>
+      <form id="createForm">
+        <div class="row">
+          <label>名称
+            <input id="createName" type="text" maxlength="200" placeholder="可留空">
+          </label>
+          <label>会话范围
+            <select id="createMode">
+              <option value="all">all — 全部会话</option>
+              <option value="allow">allow — 仅列表中的会话</option>
+              <option value="deny">deny — 排除列表中的会话</option>
+            </select>
+          </label>
+        </div>
+        <label id="createListWrap" hidden>会话 ID 列表（每行或逗号分隔）
+          <textarea id="createList" rows="3" placeholder="session-..."></textarea>
+        </label>
+        <button type="submit" class="primary">创建 Key</button>
+      </form>
+    </details>
+
+    <div id="tokenBox" class="tokenBox" hidden>
+      <strong>新 Key 令牌（只显示这一次）</strong>
+      <p>立即保存下面的令牌。关闭或刷新页面后无法再次查看；文件只保存摘要。</p>
+      <code id="tokenText"></code>
+      <button id="copyToken" type="button">复制令牌</button>
+      <p class="muted">请求时放在 <code>Authorization: Bearer &lt;令牌&gt;</code> 头里。</p>
+    </div>
+
+    <div class="tableWrap">
+      <table>
+        <thead>
+          <tr>
+            <th>名称</th>
+            <th>Key ID</th>
+            <th>状态</th>
+            <th>会话范围</th>
+            <th>创建时间</th>
+            <th>最近使用</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="keyRows"></tbody>
+      </table>
+    </div>
+    <p class="hint">会话范围：<code>allow</code> 只允许列表中的会话；<code>deny</code> 排除列表中的会话；<code>all</code> 不限制。令牌只在创建时显示一次。</p>
+  </section>
+
+  <dialog id="editDialog">
+    <form id="editForm" method="dialog">
+      <h3>编辑 Key <span id="editId" class="muted id"></span></h3>
+      <label>名称
+        <input id="editName" type="text" maxlength="200">
+      </label>
+      <label>会话范围
+        <select id="editMode">
+          <option value="all">all — 全部会话</option>
+          <option value="allow">allow — 仅列表中的会话</option>
+          <option value="deny">deny — 排除列表中的会话</option>
+        </select>
+      </label>
+      <label id="editListWrap" hidden>会话 ID 列表（每行或逗号分隔）
+        <textarea id="editList" rows="3"></textarea>
+      </label>
+      <div class="dialogActions">
+        <button id="editCancel" type="button">取消</button>
+        <button id="editSave" type="submit" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  var TOKEN_KEY = 'connect-ea2a-admin-token';
+  var state = { token: '', keys: [] };
+
+  function byId(id) { return document.getElementById(id); }
+  function el(tag, text, className) {
+    var node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+  function setStatus(text, kind) {
+    var node = byId('status');
+    node.textContent = text || '';
+    node.className = kind || '';
+  }
+  function parseList(text) {
+    var seen = {};
+    var out = [];
+    String(text || '').split(/[\n,]+/).forEach(function (part) {
+      var value = part.trim();
+      if (!value || seen[value]) return;
+      seen[value] = true;
+      out.push(value);
+    });
+    return out;
+  }
+  function sessionsText(sessions) {
+    if (!sessions) return '';
+    if (sessions.mode === 'all') return 'all';
+    var list = Array.isArray(sessions.list) ? sessions.list : [];
+    return sessions.mode + ': ' + (list.length ? list.join(', ') : '(空)');
+  }
+  function timeText(value) {
+    if (!value) return '—';
+    var date = new Date(value);
+    if (isNaN(date.getTime())) return value;
+    return date.toLocaleString();
+  }
+  function rememberToken(token) {
+    state.token = token;
+    try {
+      if (token) sessionStorage.setItem(TOKEN_KEY, token);
+      else sessionStorage.removeItem(TOKEN_KEY);
+    } catch (error) { /* sessionStorage 可能被禁用，只影响自动填充 */ }
+  }
+  function storedToken() {
+    try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch (error) { return ''; }
+  }
+
+  async function api(method, path, body) {
+    var init = { method: method, headers: { accept: 'application/json' } };
+    if (state.token) init.headers.authorization = 'Bearer ' + state.token;
+    if (body !== undefined) {
+      init.headers['content-type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    var response = await fetch(path, init);
+    var text = await response.text();
+    var data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (error) { data = null; }
+    if (!response.ok) throw new Error((data && data.error) || ('HTTP ' + response.status));
+    if (!data || data.ok !== true) throw new Error((data && data.error) || 'unexpected response');
+    return data;
+  }
+
+  function showMain(show) {
+    byId('mainPanel').hidden = !show;
+    if (!show) {
+      byId('keyRows').replaceChildren();
+      byId('tokenBox').hidden = true;
+    }
+  }
+
+  function renderKeys() {
+    var tbody = byId('keyRows');
+    tbody.replaceChildren();
+    if (!state.keys.length) {
+      var emptyRow = el('tr');
+      var emptyCell = el('td', '尚无 EA2A Key。展开上方“新建 EA2A Key”创建。', 'muted');
+      emptyCell.colSpan = 7;
+      emptyRow.appendChild(emptyCell);
+      tbody.appendChild(emptyRow);
+      return;
+    }
+    state.keys.forEach(function (key) {
+      var row = el('tr');
+      row.appendChild(el('td', key.name || '—'));
+      row.appendChild(el('td', key.id, 'id'));
+      var stateCell = el('td');
+      stateCell.appendChild(el('span', key.enabled ? '启用' : '停用', 'state ' + (key.enabled ? 'on' : 'off')));
+      row.appendChild(stateCell);
+      row.appendChild(el('td', sessionsText(key.sessions), 'id'));
+      var createdCell = el('td', timeText(key.createdAt));
+      if (key.createdAt) createdCell.title = key.createdAt;
+      row.appendChild(createdCell);
+      var usedCell = el('td', timeText(key.lastUsedAt));
+      if (key.lastUsedAt) usedCell.title = key.lastUsedAt;
+      row.appendChild(usedCell);
+
+      var actions = el('td', undefined, 'actions');
+      var editBtn = el('button', '编辑', 'small');
+      editBtn.type = 'button';
+      editBtn.addEventListener('click', function () { openEdit(key); });
+      actions.appendChild(editBtn);
+      var toggleBtn = el('button', key.enabled ? '停用' : '启用', 'small');
+      toggleBtn.type = 'button';
+      toggleBtn.addEventListener('click', function () { toggleKey(key); });
+      actions.appendChild(toggleBtn);
+      var deleteBtn = el('button', '删除', 'small danger');
+      deleteBtn.type = 'button';
+      deleteBtn.addEventListener('click', function () { deleteKey(key); });
+      actions.appendChild(deleteBtn);
+      row.appendChild(actions);
+      tbody.appendChild(row);
+    });
+  }
+
+  async function refreshKeys() {
+    if (!state.token) return;
+    setStatus('读取中…');
+    try {
+      var data = await api('GET', '/api/ea2a/keys');
+      state.keys = Array.isArray(data.keys) ? data.keys : [];
+      renderKeys();
+      showMain(true);
+      setStatus('已连接。Key 数量：' + state.keys.length + '。', 'ok');
+    } catch (error) {
+      showMain(false);
+      setStatus('读取失败：' + error.message, 'error');
+    }
+  }
+
+  function readRule(modeId, listId) {
+    var mode = byId(modeId).value;
+    return { mode: mode, list: mode === 'all' ? [] : parseList(byId(listId).value) };
+  }
+
+  function syncListVisibility(modeId, wrapId) {
+    byId(wrapId).hidden = byId(modeId).value === 'all';
+  }
+
+  var editing = null;
+  function openEdit(key) {
+    editing = key;
+    byId('editId').textContent = key.id;
+    byId('editName').value = key.name || '';
+    byId('editMode').value = key.sessions && key.sessions.mode ? key.sessions.mode : 'all';
+    byId('editList').value = key.sessions && Array.isArray(key.sessions.list) ? key.sessions.list.join('\n') : '';
+    syncListVisibility('editMode', 'editListWrap');
+    byId('editDialog').showModal();
+  }
+
+  async function saveEdit(event) {
+    event.preventDefault();
+    if (!editing) return;
+    var patch = { name: byId('editName').value, sessions: readRule('editMode', 'editList') };
+    try {
+      var data = await api('PATCH', '/api/ea2a/keys/' + encodeURIComponent(editing.id), patch);
+      byId('editDialog').close();
+      editing = null;
+      await refreshKeys();
+      setStatus('已保存 Key ' + data.key.id + '。', 'ok');
+    } catch (error) {
+      setStatus('保存失败：' + error.message, 'error');
+    }
+  }
+
+  async function toggleKey(key) {
+    try {
+      var action = key.enabled ? 'disable' : 'enable';
+      var data = await api('POST', '/api/ea2a/keys/' + encodeURIComponent(key.id) + '/' + action);
+      await refreshKeys();
+      setStatus((data.key.enabled ? '已启用 ' : '已停用 ') + data.key.id + '。', 'ok');
+    } catch (error) {
+      setStatus('操作失败：' + error.message, 'error');
+    }
+  }
+
+  async function deleteKey(key) {
+    if (!window.confirm('删除 Key ' + key.id + '？使用该令牌的请求会立即被拒绝。')) return;
+    try {
+      await api('DELETE', '/api/ea2a/keys/' + encodeURIComponent(key.id));
+      await refreshKeys();
+      setStatus('已删除 Key ' + key.id + '。', 'ok');
+    } catch (error) {
+      setStatus('删除失败：' + error.message, 'error');
+    }
+  }
+
+  async function createKey(event) {
+    event.preventDefault();
+    var body = { name: byId('createName').value, sessions: readRule('createMode', 'createList') };
+    try {
+      var data = await api('POST', '/api/ea2a/keys', body);
+      byId('tokenText').textContent = data.token;
+      byId('tokenBox').hidden = false;
+      byId('createName').value = '';
+      byId('createList').value = '';
+      await refreshKeys();
+      setStatus('已创建 Key ' + data.key.id + '。令牌只显示一次。', 'ok');
+    } catch (error) {
+      setStatus('创建失败：' + error.message, 'error');
+    }
+  }
+
+  async function copyToken() {
+    var token = byId('tokenText').textContent;
+    if (!token) return;
+    try {
+      await navigator.clipboard.writeText(token);
+      setStatus('令牌已复制。', 'ok');
+    } catch (error) {
+      var range = document.createRange();
+      range.selectNodeContents(byId('tokenText'));
+      var selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      setStatus('已选中令牌，请按 Ctrl+C 复制。', 'ok');
+    }
+  }
+
+  byId('connectBtn').addEventListener('click', function () {
+    var token = byId('token').value.trim();
+    if (!token) { setStatus('请输入管理令牌。', 'error'); return; }
+    rememberToken(token);
+    refreshKeys();
+  });
+  byId('forgetBtn').addEventListener('click', function () {
+    rememberToken('');
+    byId('token').value = '';
+    showMain(false);
+    setStatus('已清除页面中的管理令牌。');
+  });
+  byId('reloadBtn').addEventListener('click', function () { refreshKeys(); });
+  byId('createMode').addEventListener('change', function () { syncListVisibility('createMode', 'createListWrap'); });
+  byId('editMode').addEventListener('change', function () { syncListVisibility('editMode', 'editListWrap'); });
+  byId('createForm').addEventListener('submit', createKey);
+  byId('editForm').addEventListener('submit', saveEdit);
+  byId('editCancel').addEventListener('click', function () { byId('editDialog').close(); editing = null; });
+  byId('copyToken').addEventListener('click', copyToken);
+
+  var initial = storedToken();
+  if (initial) {
+    byId('token').value = initial;
+    state.token = initial;
+    refreshKeys();
+  }
+})();
+</script>
+</body>
+</html>

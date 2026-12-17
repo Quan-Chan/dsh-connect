@@ -4,7 +4,7 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "description": "DeepSeek Harness bundle with Connect use, communication and receive plugins; every entry needs a Connect key",
+  "description": "DeepSeek Harness bundle with Connect remote control, EA2A send/receive and local EA2A key management",
   "scripts": {
     "verify": "node verify/verify.mjs",
     "syntax": "node --check index.js"
@@ -15,12 +15,16 @@
   },
   "files": [
     "index.js",
+    "lib",
     "cordis.patch.yml",
     "locale/*.json",
     "NOTICE"
   ],
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.5"
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.2"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
   },
   "dsh": {
     "bundle": {

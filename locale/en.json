@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Connect interlink",
-    "description": "Lets the Agent use Connect remote control, remote communication and receive plugins"
+    "description": "Connect remote control, EA2A send and receive, and local EA2A key management"
   }
 }

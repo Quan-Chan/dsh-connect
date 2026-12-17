@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Connect 互联",
-    "description": "让 Agent 使用 Connect 的远程控制、远程通信与接收能力"
+    "description": "提供 Connect 远程控制、EA2A 收发与本机 EA2A Key 管理"
   }
 }

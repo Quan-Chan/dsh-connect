@@ -6,7 +6,7 @@
         mode: 'use'
         keyEnv: 'CONNECT_REMOTE_KEY'
         timeoutMs: 15000
-    # 通信入口：connect_comm 经 Connect EA2A 的 POST /api/ea2a/message 投递消息
+    # 通信入口：connect_comm 向任意 EA2A 终点的 POST /api/ea2a/message 投递消息
     - id: connect-comm
       name: '@local/dsh-connect'
       config:
@@ -14,12 +14,19 @@
         commKeyEnv: 'CONNECT_COMM_KEY'
         instanceName: 'dsh'
         timeoutMs: 15000
-    # 接收入口：DSH 自建 POST /api/ea2a/message，接收 Connect 的 EA2A 出站并注入指定 DSH 会话
+    # 接收入口：DSH 自建 POST /api/ea2a/message，按信封 to.sessionId 投给指定 DSH 会话
     - id: connect-receive
       name: '@local/dsh-connect'
       config:
         mode: 'receive'
         listenHost: '127.0.0.1'
         listenPort: 3421
-        commKeyEnv: 'CONNECT_COMM_KEY'
-        sessionId: 'dsh-connect-inbox'
+        maxBodyBytes: 1048576
+    # Key 管理入口：本机管理页与 /api/ea2a/keys；需要 DSH 环境变量 CONNECT_ADMIN_KEY
+    - id: connect-admin
+      name: '@local/dsh-connect'
+      config:
+        mode: 'admin'
+        listenHost: '127.0.0.1'
+        listenPort: 3422
+        adminKeyEnv: 'CONNECT_ADMIN_KEY'
