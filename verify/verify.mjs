@@ -23,11 +23,11 @@ const plugin = await import('../index.js');
 
 const REMOTE_TOKEN = 'rc_verify_remote_token';
 const ADMIN_TOKEN = 'adm_verify_admin_token';
+const COMM_SECRET = 'ck_verify_comm_secret_DO_NOT_LEAK_0123456789';
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-connect-verify-'));
 const KEY_FILE = path.join(tmpDir, 'ea2a-keys.json');
 process.env.VERIFY_REMOTE_KEY = REMOTE_TOKEN;
 process.env.VERIFY_ADMIN_KEY = ADMIN_TOKEN;
-delete process.env.VERIFY_COMM_KEY;
 
 let passed = 0;
 function pass(name) {
@@ -118,6 +118,20 @@ async function waitFor(predicate, timeoutMs = 5000) {
   }
 }
 
+async function within(promise, timeoutMs, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(label + ' timed out after ' + timeoutMs + 'ms')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function readJson(url, init) {
   const res = await fetch(url, init);
   const text = await res.text();
@@ -133,20 +147,45 @@ const connect = await startServer((req, res, rawBody) => {
   if (rawBody) {
     try { body = JSON.parse(rawBody); } catch (error) { body = null; }
   }
-  if (req.method === 'GET' && req.url === '/api/sessions') {
-    reply(res, 200, { ok: true, sessions: [{ sessionId: 'conv-1', title: 'Verify', workspace: '', mode: '', permission: '', busy: false }] });
+  if (req.method === 'GET' && req.url === '/api/meta') {
+    reply(res, 200, {
+      module: 'verify',
+      conversations: [
+        { id: 'conv-1', title: 'Verify', workspaceId: 'ws-1', mode: 'agent', permissionPreset: 'ask', pending: false, messages: 3, extra: 'ignored' },
+        { id: 'conv-2', title: 'Busy', workspaceId: 'ws-2', mode: 'chat', permissionPreset: 'full', pending: true, messages: 1 },
+        { id: 'conv-3', title: 'No workspace', workspaceId: 'missing', mode: '', permissionPreset: '', pending: false },
+        null,
+        { title: 'missing id' },
+      ],
+      workspaces: [
+        { id: 'ws-1', path: 'D:/verify/one' },
+        { id: 'ws-2', path: 'D:/verify/two' },
+        null,
+      ],
+      sessionCommands: [{ id: 'compact', args: [] }, { id: 'interrupt', args: [] }],
+    });
     return;
   }
-  if (req.method === 'POST' && /^\/api\/sessions\/[^/]+\/messages$/.test(req.url)) {
-    reply(res, 202, { ok: true, accepted: true });
+  if (req.method === 'POST' && req.url === '/api/action') {
+    if (body && body.action === 'rejected-action') {
+      reply(res, 200, { ok: false, code: 'rejected', error: 'rejected by fake Connect' });
+      return;
+    }
+    reply(res, 200, { ok: true, action: body && body.action, received: body });
     return;
   }
-  if (req.method === 'POST' && /^\/api\/sessions\/[^/]+\/commands$/.test(req.url)) {
-    reply(res, 202, { ok: true, result: { ok: true, action: 'session-command-run' } });
-    return;
-  }
-  if (req.method === 'POST' && /^\/api\/sessions\/[^/]+\/stop$/.test(req.url)) {
-    reply(res, 202, { ok: true });
+  if (req.method === 'GET' && req.url === '/api/actions') {
+    reply(res, 200, {
+      ok: true,
+      actions: [
+        { action: 'send-message', permission: 'conversation' },
+        { action: 'session-command-run', permission: 'conversation' },
+        { action: 'interrupt', permission: 'conversation' },
+        { action: 'workspace-rename', permission: 'conversation' },
+        { action: 'session-attributes', permission: 'conversation' },
+        { action: 'workspaces', permission: 'conversation' },
+      ],
+    });
     return;
   }
   if (req.method === 'POST' && req.url === '/api/ea2a/message') {
@@ -156,6 +195,14 @@ const connect = await startServer((req, res, rawBody) => {
     }
     if (body && body.text === 'unauthorized check') {
       reply(res, 401, { ok: false, code: 'unauthorized', error: 'unauthorized: missing or invalid EA2A key' });
+      return;
+    }
+    if (body && body.text === 'echo unauthorized check') {
+      reply(res, 401, {
+        ok: false,
+        code: 'unauthorized',
+        error: 'unauthorized: ' + String(req.headers.authorization || ''),
+      });
       return;
     }
     reply(res, 202, {
@@ -173,7 +220,7 @@ let allToken = '';
 
 // 假 DSH 会话与 Agent。
 const followups = new Map();
-const targetIds = ['dsh-verify-target', 'dsh-verify-other', 'dsh-verify-cold', 'dsh-sender-1'];
+const targetIds = ['dsh-verify-target', 'dsh-verify-other', 'dsh-verify-cold', 'dsh-verify-slow', 'dsh-sender-1'];
 const agentsById = new Map();
 for (const id of targetIds) {
   const agent = {
@@ -193,6 +240,7 @@ const followupCount = (id) => (followups.get(id) || []).length;
 const liveAgents = new Map([
   ['dsh-verify-target', agentOf('dsh-verify-target')],
   ['dsh-verify-other', agentOf('dsh-verify-other')],
+  ['dsh-verify-slow', agentOf('dsh-verify-slow')],
   ['dsh-sender-1', agentOf('dsh-sender-1')],
 ]);
 const knownSessions = new Set(targetIds);
@@ -258,18 +306,25 @@ function envelopeFor(sessionId, text, extra = {}) {
   return Object.assign(base, extra);
 }
 
-function postEnvelope(envelope, options = {}) {
+function postEnvelopeAt(url, envelope, options = {}) {
   const headers = {
-    authorization: 'Bearer ' + (options.token === undefined ? allToken : options.token),
     'content-type': 'application/json',
     ...(options.noIdempotency ? {} : { 'idempotency-key': envelope.id }),
     ...(options.headers || {}),
   };
-  return readJson(recvUrl, {
+  if (!options.noAuth) {
+    const token = options.token === undefined ? allToken : options.token;
+    if (token !== undefined && token !== null) headers.authorization = 'Bearer ' + token;
+  }
+  return readJson(url, {
     method: options.method || 'POST',
     headers,
     body: options.rawBody !== undefined ? options.rawBody : JSON.stringify(envelope),
   });
+}
+
+function postEnvelope(envelope, options = {}) {
+  return postEnvelopeAt(recvUrl, envelope, options);
 }
 
 try {
@@ -280,65 +335,94 @@ try {
   const useCtx = fakeCtx();
   contexts.push(useCtx);
   plugin.apply(useCtx, { mode: 'use', keyEnv: 'VERIFY_REMOTE_KEY' });
-  assert.deepEqual([...useCtx.toolMap.keys()].sort(), ['connect_control', 'connect_sessions']);
+  assert.deepEqual([...useCtx.toolMap.keys()].sort(), ['connect_action', 'connect_control', 'connect_sessions']);
   assert.equal(useCtx.skillList.length, 1);
-  assert.equal(useCtx.skillList[0].name, 'connect-remote-control');
-  assert.match(useCtx.skillList[0].content, /connect_sessions\(\{ baseUrl \}\)/);
-  assert.match(useCtx.skillList[0].content, /connect_control\(\{ baseUrl, action, sessionId/);
-  assert.match(useCtx.skillList[0].content, /每次调用都必须传 baseUrl/);
-  assert.equal(useCtx.skillList[0].source, 'bundled');
-  pass('使用入口注册 connect-remote-control skill，讲清每次传入 baseUrl 与两个工具的用法');
+  const remoteSkill = useCtx.skillList[0];
+  assert.equal(remoteSkill.name, 'connect-remote-control');
+  assert.equal(remoteSkill.source, 'bundled');
+  assert.match(remoteSkill.content, /connect_sessions\(\{ baseUrl \}\)/);
+  assert.match(remoteSkill.content, /connect_control\(\{ baseUrl, action, sessionId/);
+  assert.match(remoteSkill.content, /connect_action\(\{ baseUrl, action, fields\? \}\)/);
+  assert.match(remoteSkill.content, /\/api\/meta/);
+  assert.match(remoteSkill.content, /\/api\/action/);
+  assert.match(remoteSkill.content, /\/api\/actions/);
+  assert.match(remoteSkill.content, /每次调用都必须传 baseUrl/);
+  assert.equal(remoteSkill.content.includes('/api/sessions'), false, 'skill 不再依赖旧会话路由');
+  pass('使用入口注册 connect-remote-control skill，说明 /api/meta、/api/action、/api/actions 与三个工具');
 
   const sessions = useCtx.toolMap.get('connect_sessions');
   const control = useCtx.toolMap.get('connect_control');
+  const actionTool = useCtx.toolMap.get('connect_action');
   assert.deepEqual(Object.keys(control.parameters).sort(), ['action', 'args', 'baseUrl', 'command', 'sessionId', 'text']);
   assert.deepEqual(Object.keys(sessions.parameters), ['baseUrl']);
+  assert.deepEqual(Object.keys(actionTool.parameters).sort(), ['action', 'baseUrl', 'fields']);
   assert.equal(sessions.parameters.baseUrl.required, true);
   assert.equal(control.parameters.baseUrl.required, true);
+  assert.equal(actionTool.parameters.baseUrl.required, true);
+  assert.equal(actionTool.parameters.action.required, true);
+  assert.notEqual(actionTool.parameters.fields.required, true);
+  assert.equal(JSON.stringify(actionTool.parameters).includes('apiKey'), false, '远程控制工具不接受 apiKey');
   const kinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'fetch', 'other']);
   assert.ok(kinds.has(control.presentCall({ baseUrl: connect.url, action: 'message', sessionId: 'conv-1' }).kind));
   assert.ok(kinds.has(sessions.presentCall({ baseUrl: connect.url }).kind));
+  assert.ok(kinds.has(actionTool.presentCall({ baseUrl: connect.url, action: 'workspaces' }).kind));
 
   let before = connectRequests.length;
   await assert.rejects(async () => sessions.execute({}, {}), /needs a non-empty baseUrl/);
   await assert.rejects(async () => control.execute({ action: 'message', sessionId: 'conv-1', text: 'x' }, {}), /needs a non-empty baseUrl/);
+  await assert.rejects(async () => actionTool.execute({ action: 'workspaces' }, {}), /needs a non-empty baseUrl/);
   assert.equal(connectRequests.length, before, '缺 baseUrl 不发请求');
   await assert.rejects(async () => sessions.execute({ baseUrl: 'not a url' }, {}), /must be an http\(s\) URL/);
   assert.equal(connectRequests.length, before, '坏 baseUrl 不发请求');
   let result = await sessions.execute({ baseUrl: connect.url }, {});
   let got = connectRequests[before];
   assert.equal(got.method, 'GET');
-  assert.equal(got.url, '/api/sessions');
+  assert.equal(got.url, '/api/meta');
   assert.equal(got.headers.authorization, 'Bearer ' + REMOTE_TOKEN);
-  assert.equal(result.sessions[0].sessionId, 'conv-1');
-  pass('connect_sessions 发出 GET /api/sessions 并带远程控制 Bearer');
+  assert.deepEqual(result, {
+    ok: true,
+    sessions: [
+      { sessionId: 'conv-1', title: 'Verify', workspace: 'D:/verify/one', mode: 'agent', permission: 'ask', busy: false },
+      { sessionId: 'conv-2', title: 'Busy', workspace: 'D:/verify/two', mode: 'chat', permission: 'full', busy: true },
+      { sessionId: 'conv-3', title: 'No workspace', workspace: '', mode: '', permission: '', busy: false },
+    ],
+  });
+  pass('connect_sessions 请求 GET /api/meta，把 conversations 与 workspaces 整理为原会话摘要');
 
   before = connectRequests.length;
-  await control.execute({ baseUrl: connect.url, action: 'message', sessionId: 'conv-1', text: 'hello from DSH' }, {});
+  result = await control.execute({ baseUrl: connect.url, action: 'message', sessionId: 'conv-1', text: 'hello from DSH' }, {});
   got = connectRequests[before];
   assert.equal(got.method, 'POST');
-  assert.equal(got.url, '/api/sessions/conv-1/messages');
+  assert.equal(got.url, '/api/action');
   assert.equal(got.headers.authorization, 'Bearer ' + REMOTE_TOKEN);
   assert.equal(got.headers['content-type'], 'application/json');
-  assert.deepEqual(JSON.parse(got.rawBody), { text: 'hello from DSH' });
-  pass('connect_control action=message 发出 POST /api/sessions/:id/messages {text}');
+  assert.deepEqual(JSON.parse(got.rawBody), { action: 'send-message', conversationId: 'conv-1', text: 'hello from DSH' });
+  assert.equal(result.ok, true);
+  assert.equal(result.action, 'send-message');
+  assert.deepEqual(result.received, { action: 'send-message', conversationId: 'conv-1', text: 'hello from DSH' });
+  pass('connect_control action=message 走 POST /api/action：send-message + conversationId + text');
 
   before = connectRequests.length;
   await control.execute({ baseUrl: connect.url, action: 'command', sessionId: 'conv-1', command: 'interrupt', args: '{"label":"checkpoint"}' }, {});
   got = connectRequests[before];
   assert.equal(got.method, 'POST');
-  assert.equal(got.url, '/api/sessions/conv-1/commands');
+  assert.equal(got.url, '/api/action');
   assert.equal(got.headers.authorization, 'Bearer ' + REMOTE_TOKEN);
-  assert.deepEqual(JSON.parse(got.rawBody), { command: 'interrupt', args: { label: 'checkpoint' } });
-  pass('connect_control action=command 发出 POST /api/sessions/:id/commands {command,args}');
+  assert.deepEqual(JSON.parse(got.rawBody), {
+    action: 'session-command-run',
+    sessionId: 'conv-1',
+    command: 'interrupt',
+    args: { label: 'checkpoint' },
+  });
+  pass('connect_control action=command 走 POST /api/action：session-command-run + sessionId + command + args');
 
   before = connectRequests.length;
   await control.execute({ baseUrl: connect.url, action: 'stop', sessionId: 'conv-1' }, {});
   got = connectRequests[before];
   assert.equal(got.method, 'POST');
-  assert.equal(got.url, '/api/sessions/conv-1/stop');
-  assert.deepEqual(JSON.parse(got.rawBody), {});
-  pass('connect_control action=stop 发出 POST /api/sessions/:id/stop');
+  assert.equal(got.url, '/api/action');
+  assert.deepEqual(JSON.parse(got.rawBody), { action: 'interrupt', conversationId: 'conv-1' });
+  pass('connect_control action=stop 走 POST /api/action：interrupt + conversationId');
 
   before = connectRequests.length;
   await assert.rejects(control.execute({ baseUrl: connect.url, action: 'settings', sessionId: 'conv-1' }, {}), /message, command or stop/);
@@ -346,6 +430,63 @@ try {
   await assert.rejects(control.execute({ baseUrl: connect.url, action: 'message', sessionId: 'conv-1', text: '   ' }, {}), /non-empty text/);
   assert.equal(connectRequests.length, before);
   pass('connect_control 拒绝未知 action 与空 text，未发请求');
+
+  before = connectRequests.length;
+  result = await actionTool.execute({
+    baseUrl: connect.url,
+    action: 'workspace-rename',
+    fields: { workspaceId: 'ws-1', name: 'renamed' },
+  }, {});
+  got = connectRequests[before];
+  assert.equal(got.method, 'POST');
+  assert.equal(got.url, '/api/action');
+  assert.equal(got.headers.authorization, 'Bearer ' + REMOTE_TOKEN);
+  assert.equal(got.headers['content-type'], 'application/json');
+  assert.deepEqual(JSON.parse(got.rawBody), { workspaceId: 'ws-1', name: 'renamed', action: 'workspace-rename' });
+  assert.deepEqual(result, {
+    ok: true,
+    action: 'workspace-rename',
+    received: { workspaceId: 'ws-1', name: 'renamed', action: 'workspace-rename' },
+  });
+  before = connectRequests.length;
+  await actionTool.execute({ baseUrl: connect.url, action: 'workspaces' }, {});
+  got = connectRequests[before];
+  assert.deepEqual(JSON.parse(got.rawBody), { action: 'workspaces' });
+  before = connectRequests.length;
+  await actionTool.execute({
+    baseUrl: connect.url,
+    action: 'session-attributes',
+    fields: '{"conversationId":"conv-1","title":"T"}',
+  }, {});
+  got = connectRequests[before];
+  assert.deepEqual(JSON.parse(got.rawBody), { conversationId: 'conv-1', title: 'T', action: 'session-attributes' });
+  result = await actionTool.execute({ baseUrl: connect.url, action: 'rejected-action', fields: { conversationId: 'conv-1' } }, {});
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'rejected');
+  assert.equal(result.error, 'rejected by fake Connect');
+  pass('connect_action 把 fields 原样合并 action 后 POST /api/action，并原样返回动作结果');
+
+  before = connectRequests.length;
+  await assert.rejects(actionTool.execute({ baseUrl: connect.url, action: '   ' }, {}), /needs a non-empty action/);
+  await assert.rejects(actionTool.execute({ baseUrl: connect.url, action: 'workspaces', fields: [] }, {}), /fields must be an object/);
+  await assert.rejects(actionTool.execute({ baseUrl: connect.url, action: 'workspaces', fields: 'not json' }, {}),
+    /fields must be a JSON object/);
+  await assert.rejects(actionTool.execute({ baseUrl: connect.url, action: 'workspaces', fields: { action: 'other' } }, {}),
+    /fields must not contain action/);
+  assert.equal(connectRequests.length, before);
+  pass('connect_action 拒绝空 action、非对象 fields 与 fields 内的 action，未发请求');
+
+  assert.equal(
+    connectRequests.every((item) => item.url === '/api/meta' || item.url === '/api/action' || item.url === '/api/ea2a/message'),
+    true,
+    '使用入口只调用新接口，不依赖旧 /api/sessions 路由',
+  );
+  const catalog = await readJson(connect.url + '/api/actions');
+  assert.equal(catalog.status, 200);
+  assert.ok(Array.isArray(catalog.body.actions));
+  assert.ok(catalog.body.actions.some((row) => row.action === 'send-message'));
+  assert.equal((await readJson(connect.url + '/api/sessions')).status, 404, '假服务器的旧路由为 404');
+  pass('假 Connect 的 /api/actions 提供动作目录（假服务器定义），旧 /api/sessions 路由返回 404 且工具未调用它');
 
   // 管理入口。
   const adminCtx = fakeCtx();
@@ -392,6 +533,61 @@ try {
   response = await adminJson('GET', '/api/ea2a/keys');
   assert.equal(response.status, 200);
   assert.deepEqual(response.body.keys, []);
+
+  // 接收入口在还没有任何启用 Key 时启动：仍然监听、记录免鉴权警告。
+  receiveCtx = fakeCtx();
+  contexts.push(receiveCtx);
+  receiveCtx.services.set('sessionController', sessionController);
+  receiveCtx.services.set('attachments', attachments);
+  plugin.apply(receiveCtx, {
+    mode: 'receive',
+    listenHost: '127.0.0.1',
+    listenPort: 0,
+    maxBodyBytes: 32768,
+    keyFile: KEY_FILE,
+  });
+  assert.equal(receiveCtx.skillList.length, 1);
+  assert.equal(receiveCtx.skillList[0].name, 'connect-ea2a-inbox');
+  const receiveLine = await waitFor(() => receiveCtx.logs.find((line) => line.startsWith('connect receive listening:')));
+  const recvPort = Number(/port=(\d+)/.exec(receiveLine)[1]);
+  recvBase = 'http://127.0.0.1:' + recvPort;
+  recvUrl = recvBase + '/api/ea2a/message';
+  assert.ok(receiveCtx.logs.some((line) => line.includes(
+    'connect receive EA2A is unauthenticated: no enabled EA2A key; configure an API Key through connect-admin first',
+  )), '启动时没有启用 Key 必须记录免鉴权警告');
+
+  response = await readJson(recvBase + '/api/health');
+  assert.equal(response.status, 200);
+  assert.equal(response.body.ok, true);
+  assert.equal(response.body.service, 'connect-receive');
+  assert.equal(response.body.sessionId, null);
+  assert.equal(response.body.routing, 'to.sessionId');
+  pass('接收入口没有启用 Key 时仍启动并记录免鉴权警告；健康检查与 to.sessionId 路由可用');
+
+  let anonymousBefore = followupCount('dsh-verify-target');
+  response = await postEnvelope(envelopeFor('dsh-verify-target', 'anonymous without authorization'), { noAuth: true });
+  assert.equal(response.status, 202, JSON.stringify(response.body));
+  assert.equal(response.body.accepted, true);
+  assert.equal(followupCount('dsh-verify-target'), anonymousBefore + 1);
+  response = await postEnvelope(envelopeFor('dsh-verify-target', 'anonymous ignores stale token'), { token: 'stale-token' });
+  assert.equal(response.status, 202, '免鉴权时忽略 Authorization，旧/坏令牌不返回 401');
+  response = await postEnvelope(envelopeFor('dsh-verify-target', 'anonymous ignores admin token'), { token: ADMIN_TOKEN });
+  assert.equal(response.status, 202);
+  const otherBeforeAnonymous = followupCount('dsh-verify-other');
+  response = await postEnvelope(envelopeFor('dsh-verify-other', 'anonymous can reach other session'), { noAuth: true });
+  assert.equal(response.status, 202);
+  assert.equal(followupCount('dsh-verify-other'), otherBeforeAnonymous + 1);
+  pass('没有启用 Key 时免鉴权：无 Authorization 可投递，旧/坏令牌被忽略，任意已有会话可达');
+
+  const anonEnvelope = envelopeFor('dsh-verify-target', 'anonymous dedupe');
+  response = await postEnvelope(anonEnvelope, { noAuth: true });
+  assert.equal(response.status, 202);
+  const anonBeforeDup = followupCount('dsh-verify-target');
+  response = await postEnvelope(anonEnvelope, { noAuth: true });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.duplicate, true);
+  assert.equal(followupCount('dsh-verify-target'), anonBeforeDup);
+  pass('免鉴权请求使用独立的匿名去重命名空间：同 id 重复回 200 duplicate 且不重复注入');
 
   const crudCreated = await adminJson('POST', '/api/ea2a/keys', {
     name: 'crud',
@@ -448,39 +644,15 @@ try {
   assert.equal(response.body.key.enabled, true);
   pass('管理 API 支持改名、改会话范围、启停、未知 id 404 与空 patch 400');
 
-  // 接收入口。
-  receiveCtx = fakeCtx();
-  contexts.push(receiveCtx);
-  receiveCtx.services.set('sessionController', sessionController);
-  receiveCtx.services.set('attachments', attachments);
-  plugin.apply(receiveCtx, {
-    mode: 'receive',
-    listenHost: '127.0.0.1',
-    listenPort: 0,
-    maxBodyBytes: 32768,
-    keyFile: KEY_FILE,
-  });
-  assert.equal(receiveCtx.skillList.length, 1);
-  assert.equal(receiveCtx.skillList[0].name, 'connect-ea2a-inbox');
-  const receiveLine = await waitFor(() => receiveCtx.logs.find((line) => line.startsWith('connect receive listening:')));
-  const recvPort = Number(/port=(\d+)/.exec(receiveLine)[1]);
-  recvBase = 'http://127.0.0.1:' + recvPort;
-  recvUrl = recvBase + '/api/ea2a/message';
-
-  response = await readJson(recvBase + '/api/health');
-  assert.equal(response.status, 200);
-  assert.equal(response.body.ok, true);
-  assert.equal(response.body.service, 'connect-receive');
-  assert.equal(response.body.sessionId, null);
-  assert.equal(response.body.routing, 'to.sessionId');
-  pass('接收入口 GET /api/health 返回服务与 to.sessionId 路由（无固定会话）');
-
+  response = await postEnvelope(envelopeFor('dsh-verify-target', 'no auth while a key is enabled'), { noAuth: true });
+  assert.equal(response.status, 401);
+  assert.equal(response.body.code, 'unauthorized');
   response = await postEnvelope(envelopeFor('dsh-verify-target', 'no auth'), { token: 'wrong-token' });
   assert.equal(response.status, 401);
   assert.equal(response.body.code, 'unauthorized');
   response = await postEnvelope(envelopeFor('dsh-verify-target', 'admin token is not an ea2a key'), { token: ADMIN_TOKEN });
   assert.equal(response.status, 401);
-  pass('接收入口只接受 EA2A Key；坏令牌与管理令牌回 401');
+  pass('有启用 Key 时：缺失 Authorization、坏令牌与管理令牌回 401');
 
   response = await adminJson('DELETE', '/api/ea2a/keys/' + crudKey.id);
   assert.equal(response.status, 200);
@@ -490,8 +662,11 @@ try {
   listed = await adminJson('GET', '/api/ea2a/keys');
   assert.equal(listed.body.keys.length, 0);
   response = await postEnvelope(envelopeFor('dsh-verify-target', 'crud deleted'), { token: crudToken });
-  assert.equal(response.status, 401);
-  pass('管理 API 删除 Key，删除后立即不存在并回 404');
+  assert.equal(response.status, 202, '删除最后一把启用 Key 后回到免鉴权');
+  assert.equal(response.body.accepted, true);
+  response = await postEnvelope(envelopeFor('dsh-verify-target', 'crud deleted no auth'), { noAuth: true });
+  assert.equal(response.status, 202);
+  pass('管理 API 删除 Key 后立即不存在并 404；删除最后一把启用 Key 后下一次请求回到免鉴权，旧令牌被忽略');
 
   const allowCreated = await adminJson('POST', '/api/ea2a/keys', {
     name: 'allow-key',
@@ -515,7 +690,6 @@ try {
   assert.equal(denyCreated.status, 201);
   const denyKey = denyCreated.body.key;
   const denyToken = denyCreated.body.token;
-  process.env.VERIFY_COMM_KEY = allowToken;
   pass('管理 API 创建 allow、all、deny 三种会话范围的 Key');
 
   // 更新范围立即生效，范围判定先于会话存在检查。
@@ -724,6 +898,128 @@ try {
   assert.equal(fileAfterUse.keys.find((row) => row.id === allowKey.id).lastUsedAt, allowListed.lastUsedAt);
   pass('认证成功后更新 lastUsedAt 并写回 Key 文件');
 
+  // 只启用 admin 入口就能创建 Key；随后再启用 receive 入口，Key 可以立即使用。
+  const standaloneFile = path.join(tmpDir, 'standalone-keys.json');
+  const standaloneAdminCtx = fakeCtx();
+  contexts.push(standaloneAdminCtx);
+  plugin.apply(standaloneAdminCtx, {
+    mode: 'admin',
+    listenHost: '127.0.0.1',
+    listenPort: 0,
+    adminKeyEnv: 'VERIFY_ADMIN_KEY',
+    keyFile: standaloneFile,
+  });
+  const standaloneAdminLine = await waitFor(() => standaloneAdminCtx.logs.find(
+    (line) => line.startsWith('connect admin listening:'),
+  ));
+  const standaloneAdminBase = 'http://127.0.0.1:' + Number(/port=(\d+)/.exec(standaloneAdminLine)[1]);
+  const standaloneCreated = await readJson(standaloneAdminBase + '/api/ea2a/keys', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + ADMIN_TOKEN, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'admin-first', sessions: { mode: 'all', list: [] } }),
+  });
+  assert.equal(standaloneCreated.status, 201, JSON.stringify(standaloneCreated.body));
+  const standaloneKey = standaloneCreated.body.key;
+  const standaloneToken = standaloneCreated.body.token;
+  assert.equal(fs.existsSync(standaloneFile), true, '只有 admin 入口时 Key 已写入文件');
+
+  const standaloneCtx = fakeCtx();
+  contexts.push(standaloneCtx);
+  standaloneCtx.services.set('sessionController', sessionController);
+  standaloneCtx.services.set('attachments', attachments);
+  plugin.apply(standaloneCtx, {
+    mode: 'receive',
+    listenHost: '127.0.0.1',
+    listenPort: 0,
+    maxBodyBytes: 32768,
+    keyFile: standaloneFile,
+  });
+  const standaloneLine = await waitFor(() => standaloneCtx.logs.find(
+    (line) => line.startsWith('connect receive listening:'),
+  ));
+  const standaloneBase = 'http://127.0.0.1:' + Number(/port=(\d+)/.exec(standaloneLine)[1]);
+  const standaloneUrl = standaloneBase + '/api/ea2a/message';
+
+  response = await postEnvelopeAt(standaloneUrl, envelopeFor('dsh-verify-target', 'standalone no auth'), { noAuth: true });
+  assert.equal(response.status, 401);
+  response = await postEnvelopeAt(standaloneUrl, envelopeFor('dsh-verify-target', 'standalone with admin-first key'), { token: standaloneToken });
+  assert.equal(response.status, 202);
+  pass('只启用 connect-admin 即可创建 Key（不依赖 receive）；之后再启用 receive，Key 可以投递');
+
+  const standaloneKeys = () => readJson(standaloneAdminBase + '/api/ea2a/keys', {
+    headers: { authorization: 'Bearer ' + ADMIN_TOKEN },
+  });
+  let standaloneList = await standaloneKeys();
+  const standaloneUsedBeforeDisable = standaloneList.body.keys.find((key) => key.id === standaloneKey.id).lastUsedAt;
+  assert.ok(standaloneUsedBeforeDisable);
+
+  response = await readJson(standaloneAdminBase + '/api/ea2a/keys/' + standaloneKey.id + '/disable', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + ADMIN_TOKEN },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.key.enabled, false);
+  const targetBeforeStandaloneAnon = followupCount('dsh-verify-target');
+  response = await postEnvelopeAt(standaloneUrl, envelopeFor('dsh-verify-target', 'standalone anonymous after disable'), { noAuth: true });
+  assert.equal(response.status, 202);
+  assert.equal(followupCount('dsh-verify-target'), targetBeforeStandaloneAnon + 1);
+  response = await postEnvelopeAt(standaloneUrl, envelopeFor('dsh-verify-target', 'standalone disabled token ignored'), { token: standaloneToken });
+  assert.equal(response.status, 202);
+  standaloneList = await standaloneKeys();
+  assert.equal(standaloneList.body.keys.find((key) => key.id === standaloneKey.id).lastUsedAt, standaloneUsedBeforeDisable,
+    '免鉴权或停用 Key 被忽略的请求不能更新 lastUsedAt');
+  assert.equal(standaloneList.body.keys.find((key) => key.id === standaloneKey.id).enabled, false, '停用的 Key 仍保留在表中');
+  pass('全部 Key 停用后回到免鉴权：无 Authorization 与旧令牌都接受，lastUsedAt 不变，停用 Key 仍保留');
+
+  // 匿名在途请求与新启用 Key 的同 id 请求分属不同去重命名空间，后者不等待前者。
+  const slowAgent = agentOf('dsh-verify-slow');
+  const slowOriginalFollowup = slowAgent.followup.bind(slowAgent);
+  let slowStarted = false;
+  let releaseSlow = null;
+  let slowBlocked = false;
+  slowAgent.followup = async (message) => {
+    if (!slowBlocked) {
+      slowBlocked = true;
+      slowStarted = true;
+      await new Promise((resolve) => { releaseSlow = resolve; });
+    }
+    return slowOriginalFollowup(message);
+  };
+  const slowEnvelope = envelopeFor('dsh-verify-slow', 'anonymous in flight before authentication is enabled');
+  const slowBefore = followupCount('dsh-verify-slow');
+  const anonymousPending = postEnvelopeAt(standaloneUrl, slowEnvelope, { noAuth: true });
+  await waitFor(() => slowStarted);
+
+  response = await readJson(standaloneAdminBase + '/api/ea2a/keys/' + standaloneKey.id + '/enable', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + ADMIN_TOKEN },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.key.enabled, true);
+  response = await postEnvelopeAt(standaloneUrl, envelopeFor('dsh-verify-target', 'auth restored'), { noAuth: true });
+  assert.equal(response.status, 401);
+
+  let authenticatedSlow;
+  try {
+    authenticatedSlow = await within(
+      postEnvelopeAt(standaloneUrl, slowEnvelope, { token: standaloneToken }),
+      3000,
+      'authenticated request with the same dedupe tuple while anonymous request is in flight',
+    );
+    assert.equal(authenticatedSlow.status, 202, JSON.stringify(authenticatedSlow.body));
+    assert.equal(authenticatedSlow.body.accepted, true);
+  } finally {
+    if (releaseSlow) releaseSlow();
+  }
+  response = await within(anonymousPending, 3000, 'anonymous in-flight request completion');
+  assert.equal(response.status, 202, JSON.stringify(response.body));
+  assert.equal(followupCount('dsh-verify-slow'), slowBefore + 2);
+  standaloneList = await standaloneKeys();
+  assert.notEqual(standaloneList.body.keys.find((key) => key.id === standaloneKey.id).lastUsedAt, standaloneUsedBeforeDisable,
+    '真实 Key 请求继续更新 lastUsedAt');
+  slowAgent.followup = slowOriginalFollowup;
+  pass('重新启用 Key 后缺 Authorization 回 401；匿名在途同 id 请求不阻塞新 Key 请求，两者各注入一次');
+
   // 通信入口：from 自动取调用会话。
   const senderAgent = agentOf('dsh-sender-1');
   const signal = new AbortController().signal;
@@ -733,7 +1029,6 @@ try {
   commCtx.services.set('sessionQuery', sessionQuery);
   plugin.apply(commCtx, {
     mode: 'comm',
-    commKeyEnv: 'VERIFY_COMM_KEY',
     instanceName: 'dsh-verify',
     timeoutMs: 5000,
   });
@@ -742,10 +1037,14 @@ try {
   assert.equal(commCtx.skillList[0].name, 'connect-ea2a-outbound');
   const comm = commCtx.toolMap.get('connect_comm');
   assert.deepEqual(Object.keys(comm.parameters).sort(),
-    ['about', 'baseUrl', 'id', 'images', 'replyTo', 'sessionId', 'text']);
+    ['about', 'apiKey', 'baseUrl', 'id', 'images', 'replyTo', 'sessionId', 'text']);
   assert.equal(comm.parameters.baseUrl.required, true);
+  assert.notEqual(comm.parameters.apiKey.required, true);
+  assert.match(comm.parameters.apiKey.description, /secret/i);
+  assert.match(comm.description, /apiKey/);
+  assert.equal(JSON.stringify(comm.parameters).includes('commKeyEnv'), false);
   assert.ok(kinds.has(comm.presentCall({ baseUrl: connect.url, sessionId: 'conv-1' }).kind));
-  pass('通信入口工具参数保持不变，注册 connect-ea2a-outbound skill');
+  pass('通信入口参数新增可选 apiKey（不再有 commKeyEnv 配置），注册 connect-ea2a-outbound skill');
 
   before = connectRequests.length;
   await assert.rejects(comm.execute({ sessionId: 'conv-1', text: 'x' }, exec), /needs a non-empty baseUrl/);
@@ -754,10 +1053,24 @@ try {
   assert.equal(connectRequests.length, before);
   pass('connect_comm 每次必传 baseUrl；没有调用会话时拒绝发送');
 
+  before = connectRequests.length;
+  result = await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'no apiKey header' }, exec);
+  got = connectRequests[before];
+  assert.equal(got.method, 'POST');
+  assert.equal(got.url, '/api/ea2a/message');
+  assert.equal(got.headers.authorization, undefined, '省略 apiKey 时不发送 Authorization 头');
+  assert.equal(result.status, 202);
+  before = connectRequests.length;
+  await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'empty apiKey header', apiKey: '' }, exec);
+  got = connectRequests[before];
+  assert.equal(got.headers.authorization, undefined, '空 apiKey 时不发送 Authorization 头');
+  pass('connect_comm 省略或传空 apiKey 时请求不带 Authorization 头，也不调用 keyEnv/tokenOf');
+
   const images = [{ name: 'a.png', mime: 'image/png', dataUrl: 'data:image/png;base64,AA==' }];
   before = connectRequests.length;
   result = await comm.execute({
     baseUrl: connect.url,
+    apiKey: allowToken,
     sessionId: 'conv-1',
     text: 'hello Connect',
     about: 'runs verification',
@@ -769,6 +1082,7 @@ try {
   assert.equal(got.method, 'POST');
   assert.equal(got.url, '/api/ea2a/message');
   assert.equal(got.headers.authorization, 'Bearer ' + allowToken);
+  assert.equal(got.rawBody.includes(allowToken), false, 'apiKey 不进入信封与 id');
   assert.equal(got.headers['content-type'], 'application/json');
   assert.equal(got.headers['idempotency-key'], sent.id);
   assert.match(sent.id, /^msg-[A-Za-z0-9._:-]{1,196}$/);
@@ -788,7 +1102,8 @@ try {
   assert.equal(result.status, 202);
   assert.equal(result.accepted, true);
   assert.equal(result.id, sent.id);
-  pass('connect_comm 用 EA2A v1 信封 POST /api/ea2a/message，from 取当前 DSH 会话 ID 与标题');
+  assert.equal(JSON.stringify(result).includes(allowToken), false, 'apiKey 不进入回执');
+  pass('connect_comm 带 apiKey 时发送 Bearer 请求头；用 EA2A v1 信封 POST /api/ea2a/message，from 取当前 DSH 会话 ID 与标题');
 
   before = connectRequests.length;
   result = await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'duplicate check' }, exec);
@@ -799,18 +1114,27 @@ try {
 
   let rejected = null;
   try {
-    await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'unauthorized check' }, exec);
+    await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'unauthorized check', apiKey: allowToken }, exec);
   } catch (error) {
     rejected = error;
   }
   assert.ok(rejected && /Connect HTTP 401/.test(rejected.message), '401 应转成可读错误');
   assert.equal(rejected.message.includes(allowToken), false, '错误不带令牌');
-  pass('connect_comm 把 401 变成错误且错误文本不含令牌');
+  rejected = null;
+  try {
+    await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'echo unauthorized check', apiKey: COMM_SECRET }, exec);
+  } catch (error) {
+    rejected = error;
+  }
+  assert.ok(rejected && /Connect HTTP 401/.test(rejected.message), '401 应转成可读错误');
+  assert.equal(rejected.message.includes(COMM_SECRET), false, '服务端回显 Authorization 时错误文本也不含 apiKey');
+  assert.match(rejected.message, /\[redacted\]/);
+  pass('connect_comm 把 401 变成错误；错误文本不回显 apiKey，服务端回显 Authorization 时也会遮蔽');
 
   // 默认 comm 配置、没有标题时的回退。
   const commDefaultCtx = fakeCtx();
   contexts.push(commDefaultCtx);
-  plugin.apply(commDefaultCtx, { mode: 'comm', commKeyEnv: 'VERIFY_COMM_KEY' });
+  plugin.apply(commDefaultCtx, { mode: 'comm' });
   const fallbackAgent = {
     id: 'dsh-unlisted-sender',
     session: { id: 'dsh-unlisted-sender', header: { id: 'dsh-unlisted-sender' } },
@@ -822,6 +1146,7 @@ try {
   );
   got = connectRequests[before];
   sent = JSON.parse(got.rawBody);
+  assert.equal(got.headers.authorization, undefined, '默认配置没有发送方 Key，省略 apiKey 不带 Authorization');
   assert.deepEqual(sent.from, {
     instance: 'dsh',
     agent: 'dsh-unlisted-sender',
@@ -829,7 +1154,7 @@ try {
   });
   assert.deepEqual(Object.keys(sent).sort(), ['from', 'id', 't', 'text', 'to', 'version']);
   assert.equal(sent.id.includes('undefined'), false);
-  pass('connect_comm 默认 instanceName=dsh；没有标题时 from.name 回退到会话 ID');
+  pass('connect_comm 默认 instanceName=dsh；没有标题时 from.name 回退到会话 ID；默认无 Authorization 头');
 
   before = connectRequests.length;
   result = await comm.execute({ baseUrl: connect.url, sessionId: 'conv-1', text: 'idempotent retry', id: 'msg-retry-0001' }, exec);
@@ -843,6 +1168,7 @@ try {
   const targetBeforeRoundtrip = followupCount('dsh-verify-target');
   result = await comm.execute({
     baseUrl: recvBase,
+    apiKey: allowToken,
     sessionId: 'dsh-verify-target',
     text: 'hello via DSH',
     about: 'self description',
@@ -862,6 +1188,13 @@ try {
   // 默认通信的 skill 与实际语义一致。
   const commSkill = commCtx.skillList[0].content;
   const receiveSkill = receiveCtx.skillList[0].content;
+  assert.match(commSkill, /connect_comm\(\{ baseUrl, apiKey, sessionId/);
+  assert.match(commSkill, /apiKey：可选的 EA2A API Key/);
+  assert.match(commSkill, /非空时请求头带 Authorization: Bearer <apiKey>/);
+  assert.match(commSkill, /省略或空字符串时/);
+  assert.match(commSkill, /不带 Authorization 头/);
+  assert.match(commSkill, /apiKey 是秘密/);
+  assert.match(commSkill, /不读环境变量/);
   assert.match(commSkill, /每次调用必须传 baseUrl/);
   assert.match(commSkill, /from\.agent 是当前 DSH 会话 ID/);
   assert.match(commSkill, /from\.name 是该会话的当前标题/);
@@ -871,27 +1204,46 @@ try {
   assert.match(commSkill, /200.*duplicate/);
   assert.match(commSkill, /Idempotency-Key/);
   assert.equal(/from\.instance \/ from\.agent \/ from\.name 由插件配置/.test(commSkill), false);
+  assert.equal(commSkill.includes('commKeyEnv'), false);
   assert.match(receiveSkill, /没有固定 inbox/);
   assert.match(receiveSkill, /to\.sessionId/);
   assert.match(receiveSkill, /EA2A Key 表/);
-  assert.match(receiveSkill, /不是 commKeyEnv/);
+  assert.match(receiveSkill, /没有启用 Key/);
+  assert.match(receiveSkill, /免鉴权/);
+  assert.match(receiveSkill, /enabled=true/);
+  assert.match(receiveSkill, /connect-admin/);
+  assert.match(receiveSkill, /匿名命名空间/);
+  assert.match(receiveSkill, /all\/allow\/deny/);
   assert.match(receiveSkill, /403/);
   assert.match(receiveSkill, /404/);
   assert.match(receiveSkill, /409/);
   assert.match(receiveSkill, /202/);
   assert.match(receiveSkill, /200/);
+  assert.equal(receiveSkill.includes('commKeyEnv'), false);
   assert.match(comm.description, /calling DSH session/);
+  assert.match(comm.description, /Optional apiKey/);
+  assert.match(comm.description, /secret/);
   assert.match(receiveCtx.skillList[0].description, /to\.sessionId/);
-  pass('三个 skill 的关键事实与实现一致（baseUrl、from、任意会话、Key 表与状态码）');
+  assert.match(receiveCtx.skillList[0].description, /unauthenticated/i);
+  pass('三个 skill 的关键事实与实现一致（可选 apiKey、免鉴权开关、Key 表范围、新接口与状态码）');
 
   // 日志不含令牌。
-  const allLogs = JSON.stringify([adminCtx.logs, receiveCtx.logs, useCtx.logs, commCtx.logs]);
+  const allLogs = JSON.stringify([
+    adminCtx.logs,
+    receiveCtx.logs,
+    useCtx.logs,
+    commCtx.logs,
+    standaloneAdminCtx.logs,
+    standaloneCtx.logs,
+  ]);
   assert.equal(allLogs.includes(REMOTE_TOKEN), false);
   assert.equal(allLogs.includes(ADMIN_TOKEN), false);
   assert.equal(allLogs.includes(allowToken), false);
   assert.equal(allLogs.includes(crudToken), false);
+  assert.equal(allLogs.includes(standaloneToken), false);
+  assert.equal(allLogs.includes(COMM_SECRET), false);
   assert.equal(allLogs.includes('sha256:'), false);
-  pass('管理、接收与工具日志不含令牌与摘要');
+  pass('管理、接收与工具日志不含令牌、摘要与 apiKey');
 
   // 旧配置和不再支持的配置明确报错。
   assert.throws(
@@ -900,17 +1252,13 @@ try {
     '旧配置字段 baseUrl 必须被拒绝',
   );
   assert.throws(
-    () => plugin.apply(fakeCtx(), { mode: 'comm', commBaseUrl: connect.url, commKeyEnv: 'VERIFY_COMM_KEY' }),
+    () => plugin.apply(fakeCtx(), { mode: 'comm', commBaseUrl: connect.url }),
     /commBaseUrl is no longer accepted/,
     '旧配置字段 commBaseUrl 必须被拒绝',
   );
   assert.throws(
     () => plugin.apply(fakeCtx(), { mode: 'receive', sessionId: 'dsh-verify-inbox' }),
     /sessionId is no longer accepted/,
-  );
-  assert.throws(
-    () => plugin.apply(fakeCtx(), { mode: 'receive', commKeyEnv: 'VERIFY_COMM_KEY' }),
-    /commKeyEnv is not used by mode receive/,
   );
   assert.throws(
     () => plugin.apply(fakeCtx(), { mode: 'receive', provider: 'deepseek' }),
@@ -923,6 +1271,14 @@ try {
   assert.throws(
     () => plugin.apply(fakeCtx(), { mode: 'comm', agentName: 'Verify Agent' }),
     /agentName is no longer accepted/,
+  );
+  assert.throws(
+    () => plugin.apply(fakeCtx(), { mode: 'comm', unexpected: true }),
+    /not supported in mode comm/,
+  );
+  assert.throws(
+    () => plugin.apply(fakeCtx(), { mode: 'receive', unexpected: true }),
+    /not supported in mode receive/,
   );
   assert.throws(
     () => plugin.apply(fakeCtx(), { mode: 'use', listenPort: 3421 }),
@@ -941,15 +1297,37 @@ try {
   assert.ok(Array.isArray(packageJson.files));
   assert.ok(packageJson.files.includes('lib'));
   assert.ok(packageJson.files.includes('index.js'));
+  assert.equal(packageJson.icon, undefined);
   const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
   assert.ok(readme.includes('0.3.0-rc.2'));
   assert.equal(readme.includes('0.2.1-rc.5'), false);
   assert.ok(readme.includes('CONNECT_ADMIN_KEY'));
   assert.ok(readme.includes('to.sessionId'));
   assert.ok(readme.includes('include:connect-admin'));
+  assert.ok(readme.includes('apiKey'));
+  assert.ok(readme.includes('connect_action'));
+  assert.ok(readme.includes('/api/meta'));
+  assert.ok(readme.includes('/api/action'));
+  assert.ok(readme.includes('/api/actions'));
+  assert.ok(readme.includes('免鉴权'));
+  assert.ok(readme.includes('connect-admin'));
+  assert.equal(readme.includes('commKeyEnv'), false);
+  assert.equal(readme.includes('CONNECT_COMM_KEY'), false);
   const patchText = fs.readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8');
   assert.ok(patchText.includes('mode: \'admin\''));
-  pass('package.json、README 与 cordis.patch.yml 的版本声明和四入口说明一致');
+  assert.ok(patchText.includes('mode: \'comm\''));
+  assert.equal(patchText.includes('commKeyEnv'), false);
+  const zhLocale = JSON.parse(fs.readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'));
+  const enLocale = JSON.parse(fs.readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'));
+  assert.match(zhLocale.meta.description, /API Key/);
+  assert.match(zhLocale.meta.description, /先/);
+  assert.match(enLocale.meta.description, /API Key/);
+  assert.match(enLocale.meta.description, /before enabling EA2A receive/);
+  for (const skill of [remoteSkill, commCtx.skillList[0], receiveCtx.skillList[0]]) {
+    assert.equal(skill.content.includes('commKeyEnv'), false);
+    assert.equal(skill.content.includes('/api/sessions'), false);
+  }
+  pass('package.json、README、locale、三份 skill 与 cordis.patch.yml 对齐可选 apiKey、免鉴权与四入口说明，且未恢复 icon');
 } finally {
   for (const ctx of [...contexts].reverse()) await disposeCtx(ctx);
   connect.server.closeAllConnections();

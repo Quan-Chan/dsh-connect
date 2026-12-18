@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Connect interlink",
-    "description": "Connect remote control, EA2A send and receive, and local EA2A key management"
+    "description": "Connect remote control, EA2A send and receive, and local EA2A key management; configure an API Key through connect-admin before enabling EA2A receive"
   }
 }

@@ -1,4 +1,4 @@
-# 使用入口：远程控制接口（connect_control、connect_sessions）
+# 使用入口：远程控制动作接口（connect_control、connect_sessions、connect_action）
 - insert:
     - id: connect-use
       name: '@local/dsh-connect'
@@ -11,10 +11,9 @@
       name: '@local/dsh-connect'
       config:
         mode: 'comm'
-        commKeyEnv: 'CONNECT_COMM_KEY'
         instanceName: 'dsh'
         timeoutMs: 15000
-    # 接收入口：DSH 自建 POST /api/ea2a/message，按信封 to.sessionId 投给指定 DSH 会话
+    # 接收入口：DSH 自建 POST /api/ea2a/message；没有启用 Key 时免鉴权，建议先启用 connect-admin 创建 Key
     - id: connect-receive
       name: '@local/dsh-connect'
       config:

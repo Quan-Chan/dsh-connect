@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Connect 互联",
-    "description": "提供 Connect 远程控制、EA2A 收发与本机 EA2A Key 管理"
+    "description": "提供 Connect 远程控制、EA2A 收发与本机 EA2A Key 管理；启用 EA2A 接收入口前先通过 connect-admin 配置 API Key"
   }
 }
