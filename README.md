@@ -326,7 +326,7 @@ npm pack --dry-run
 
 `verify/verify.mjs` 用 `node:module` 的 resolve hook 把 `@deepseek-ai/dsh-tools` 换成本地测试桩，用假 DSH 上下文调用 `apply`，并对本地假 HTTP 服务断言：
 
-- 四个工具都必须带非空 `baseUrl`，不带时报错且不发请求；旧的配置字段 `baseUrl`/`commBaseUrl` 与未知配置键被拒绝。
+- 六个工具都必须带非空 `baseUrl`，不带时报错且不发请求；旧的配置字段 `baseUrl`/`commBaseUrl` 与未知配置键被拒绝。
 - `connect_sessions` 请求 `GET /api/meta`，把 `conversations` 与 `workspaces` 整理成六字段会话摘要；`connect_meta` 原样返回完整 meta，以及远端按受限 Key 裁剪后的 meta；`connect_control` 的 message、command、stop 与 `connect_action` 都向 `/api/action` 发对应动作正文，远程控制 Bearer 不变。假服务器的旧 `/api/sessions` 路由返回 404，工具不依赖旧路由；`connect_action` 合并 `fields`、拒绝含 `action` 的 fields，并原样返回动作结果（含 `ok: false`）。
 - 假服务器的 `GET /api/actions` 提供动作目录，`connect_actions` 原样返回该响应；`connect_action` 不硬编码本地动作名单。
 - `connect_comm` 的 `apiKey` 有值才带 `Authorization: Bearer`，省略或空串时不带该头、不读环境变量；`apiKey` 不进信封、id、回执、错误文本或日志，服务端回显 Authorization 时被遮蔽。EA2A v1 信封、`Idempotency-Key`、`from`、`about`、`replyTo`、`images`、幂等 id 不变。
