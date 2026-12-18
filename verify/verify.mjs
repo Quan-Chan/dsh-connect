@@ -22,8 +22,47 @@ registerHooks({
 const plugin = await import('../index.js');
 
 const REMOTE_TOKEN = 'rc_verify_remote_token';
+const LIMITED_REMOTE_TOKEN = 'rc_verify_limited_remote_token';
 const ADMIN_TOKEN = 'adm_verify_admin_token';
 const COMM_SECRET = 'ck_verify_comm_secret_DO_NOT_LEAK_0123456789';
+const LIMITED_META = {
+  module: 'verify',
+  name: 'front',
+  port: 0,
+  host: '127.0.0.1',
+  authEnabled: true,
+  coreLoop: true,
+  commReady: true,
+  eventCount: 0,
+  version: '0.1.0',
+};
+const FAKE_META = {
+  module: 'verify',
+  conversations: [
+    { id: 'conv-1', title: 'Verify', workspaceId: 'ws-1', mode: 'agent', permissionPreset: 'ask', pending: false, messages: 3, extra: 'ignored' },
+    { id: 'conv-2', title: 'Busy', workspaceId: 'ws-2', mode: 'chat', permissionPreset: 'full', pending: true, messages: 1 },
+    { id: 'conv-3', title: 'No workspace', workspaceId: 'missing', mode: '', permissionPreset: '', pending: false },
+    null,
+    { title: 'missing id' },
+  ],
+  workspaces: [
+    { id: 'ws-1', path: 'D:/verify/one' },
+    { id: 'ws-2', path: 'D:/verify/two' },
+    null,
+  ],
+  sessionCommands: [{ id: 'compact', args: [] }, { id: 'interrupt', args: [] }],
+};
+const FAKE_ACTIONS = {
+  ok: true,
+  actions: [
+    { action: 'send-message', permission: 'conversation' },
+    { action: 'session-command-run', permission: 'conversation' },
+    { action: 'interrupt', permission: 'conversation' },
+    { action: 'workspace-rename', permission: 'conversation' },
+    { action: 'session-attributes', permission: 'conversation' },
+    { action: 'workspaces', permission: 'conversation' },
+  ],
+};
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-connect-verify-'));
 const KEY_FILE = path.join(tmpDir, 'ea2a-keys.json');
 process.env.VERIFY_REMOTE_KEY = REMOTE_TOKEN;
@@ -148,22 +187,11 @@ const connect = await startServer((req, res, rawBody) => {
     try { body = JSON.parse(rawBody); } catch (error) { body = null; }
   }
   if (req.method === 'GET' && req.url === '/api/meta') {
-    reply(res, 200, {
-      module: 'verify',
-      conversations: [
-        { id: 'conv-1', title: 'Verify', workspaceId: 'ws-1', mode: 'agent', permissionPreset: 'ask', pending: false, messages: 3, extra: 'ignored' },
-        { id: 'conv-2', title: 'Busy', workspaceId: 'ws-2', mode: 'chat', permissionPreset: 'full', pending: true, messages: 1 },
-        { id: 'conv-3', title: 'No workspace', workspaceId: 'missing', mode: '', permissionPreset: '', pending: false },
-        null,
-        { title: 'missing id' },
-      ],
-      workspaces: [
-        { id: 'ws-1', path: 'D:/verify/one' },
-        { id: 'ws-2', path: 'D:/verify/two' },
-        null,
-      ],
-      sessionCommands: [{ id: 'compact', args: [] }, { id: 'interrupt', args: [] }],
-    });
+    if (req.headers.authorization === 'Bearer ' + LIMITED_REMOTE_TOKEN) {
+      reply(res, 200, LIMITED_META);
+      return;
+    }
+    reply(res, 200, FAKE_META);
     return;
   }
   if (req.method === 'POST' && req.url === '/api/action') {
@@ -175,17 +203,7 @@ const connect = await startServer((req, res, rawBody) => {
     return;
   }
   if (req.method === 'GET' && req.url === '/api/actions') {
-    reply(res, 200, {
-      ok: true,
-      actions: [
-        { action: 'send-message', permission: 'conversation' },
-        { action: 'session-command-run', permission: 'conversation' },
-        { action: 'interrupt', permission: 'conversation' },
-        { action: 'workspace-rename', permission: 'conversation' },
-        { action: 'session-attributes', permission: 'conversation' },
-        { action: 'workspaces', permission: 'conversation' },
-      ],
-    });
+    reply(res, 200, FAKE_ACTIONS);
     return;
   }
   if (req.method === 'POST' && req.url === '/api/ea2a/message') {
@@ -335,7 +353,13 @@ try {
   const useCtx = fakeCtx();
   contexts.push(useCtx);
   plugin.apply(useCtx, { mode: 'use', keyEnv: 'VERIFY_REMOTE_KEY' });
-  assert.deepEqual([...useCtx.toolMap.keys()].sort(), ['connect_action', 'connect_control', 'connect_sessions']);
+  assert.deepEqual([...useCtx.toolMap.keys()].sort(), [
+    'connect_action',
+    'connect_actions',
+    'connect_control',
+    'connect_meta',
+    'connect_sessions',
+  ]);
   assert.equal(useCtx.skillList.length, 1);
   const remoteSkill = useCtx.skillList[0];
   assert.equal(remoteSkill.name, 'connect-remote-control');
@@ -343,34 +367,50 @@ try {
   assert.match(remoteSkill.content, /connect_sessions\(\{ baseUrl \}\)/);
   assert.match(remoteSkill.content, /connect_control\(\{ baseUrl, action, sessionId/);
   assert.match(remoteSkill.content, /connect_action\(\{ baseUrl, action, fields\? \}\)/);
+  assert.match(remoteSkill.content, /connect_actions\(\{ baseUrl \}\)/);
+  assert.match(remoteSkill.content, /connect_meta\(\{ baseUrl \}\)/);
   assert.match(remoteSkill.content, /\/api\/meta/);
   assert.match(remoteSkill.content, /\/api\/action/);
   assert.match(remoteSkill.content, /\/api\/actions/);
   assert.match(remoteSkill.content, /每次调用都必须传 baseUrl/);
   assert.equal(remoteSkill.content.includes('/api/sessions'), false, 'skill 不再依赖旧会话路由');
-  pass('使用入口注册 connect-remote-control skill，说明 /api/meta、/api/action、/api/actions 与三个工具');
+  pass('使用入口注册 connect-remote-control skill，说明 /api/meta、/api/action、/api/actions 与五个工具');
 
   const sessions = useCtx.toolMap.get('connect_sessions');
   const control = useCtx.toolMap.get('connect_control');
   const actionTool = useCtx.toolMap.get('connect_action');
+  const actionsTool = useCtx.toolMap.get('connect_actions');
+  const metaTool = useCtx.toolMap.get('connect_meta');
   assert.deepEqual(Object.keys(control.parameters).sort(), ['action', 'args', 'baseUrl', 'command', 'sessionId', 'text']);
   assert.deepEqual(Object.keys(sessions.parameters), ['baseUrl']);
   assert.deepEqual(Object.keys(actionTool.parameters).sort(), ['action', 'baseUrl', 'fields']);
+  assert.deepEqual(Object.keys(actionsTool.parameters), ['baseUrl']);
+  assert.deepEqual(Object.keys(metaTool.parameters), ['baseUrl']);
   assert.equal(sessions.parameters.baseUrl.required, true);
   assert.equal(control.parameters.baseUrl.required, true);
   assert.equal(actionTool.parameters.baseUrl.required, true);
+  assert.equal(actionsTool.parameters.baseUrl.required, true);
+  assert.equal(metaTool.parameters.baseUrl.required, true);
   assert.equal(actionTool.parameters.action.required, true);
   assert.notEqual(actionTool.parameters.fields.required, true);
   assert.equal(JSON.stringify(actionTool.parameters).includes('apiKey'), false, '远程控制工具不接受 apiKey');
+  assert.match(actionsTool.description, /GET \{baseUrl\}\/api\/actions/);
+  assert.match(actionsTool.description, /unchanged/);
+  assert.match(metaTool.description, /GET \{baseUrl\}\/api\/meta/);
+  assert.match(metaTool.description, /unchanged/);
   const kinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'fetch', 'other']);
   assert.ok(kinds.has(control.presentCall({ baseUrl: connect.url, action: 'message', sessionId: 'conv-1' }).kind));
   assert.ok(kinds.has(sessions.presentCall({ baseUrl: connect.url }).kind));
   assert.ok(kinds.has(actionTool.presentCall({ baseUrl: connect.url, action: 'workspaces' }).kind));
+  assert.ok(kinds.has(actionsTool.presentCall({ baseUrl: connect.url }).kind));
+  assert.ok(kinds.has(metaTool.presentCall({ baseUrl: connect.url }).kind));
 
   let before = connectRequests.length;
   await assert.rejects(async () => sessions.execute({}, {}), /needs a non-empty baseUrl/);
   await assert.rejects(async () => control.execute({ action: 'message', sessionId: 'conv-1', text: 'x' }, {}), /needs a non-empty baseUrl/);
   await assert.rejects(async () => actionTool.execute({ action: 'workspaces' }, {}), /needs a non-empty baseUrl/);
+  await assert.rejects(async () => actionsTool.execute({}, {}), /needs a non-empty baseUrl/);
+  await assert.rejects(async () => metaTool.execute({}, {}), /needs a non-empty baseUrl/);
   assert.equal(connectRequests.length, before, '缺 baseUrl 不发请求');
   await assert.rejects(async () => sessions.execute({ baseUrl: 'not a url' }, {}), /must be an http\(s\) URL/);
   assert.equal(connectRequests.length, before, '坏 baseUrl 不发请求');
@@ -388,6 +428,40 @@ try {
     ],
   });
   pass('connect_sessions 请求 GET /api/meta，把 conversations 与 workspaces 整理为原会话摘要');
+
+  before = connectRequests.length;
+  result = await actionsTool.execute({ baseUrl: connect.url }, {});
+  got = connectRequests[before];
+  assert.equal(got.method, 'GET');
+  assert.equal(got.url, '/api/actions');
+  assert.equal(got.headers.authorization, 'Bearer ' + REMOTE_TOKEN);
+  assert.deepEqual(result, FAKE_ACTIONS);
+  pass('connect_actions 请求 GET /api/actions 并原样返回 Connect 动作目录（本地不硬编码动作清单）');
+
+  before = connectRequests.length;
+  result = await metaTool.execute({ baseUrl: connect.url }, {});
+  got = connectRequests[before];
+  assert.equal(got.method, 'GET');
+  assert.equal(got.url, '/api/meta');
+  assert.equal(got.headers.authorization, 'Bearer ' + REMOTE_TOKEN);
+  assert.deepEqual(result, FAKE_META);
+  pass('connect_meta 请求 GET /api/meta 并原样返回完整 meta（本地不裁剪）');
+
+  const savedRemoteKey = process.env.VERIFY_REMOTE_KEY;
+  process.env.VERIFY_REMOTE_KEY = LIMITED_REMOTE_TOKEN;
+  let limitedMetaResult;
+  let limitedSessionsResult;
+  try {
+    limitedMetaResult = await metaTool.execute({ baseUrl: connect.url }, {});
+    limitedSessionsResult = await sessions.execute({ baseUrl: connect.url }, {});
+  } finally {
+    process.env.VERIFY_REMOTE_KEY = savedRemoteKey;
+  }
+  assert.deepEqual(limitedMetaResult, LIMITED_META);
+  assert.equal(Object.hasOwn(limitedMetaResult, 'conversations'), false, '受限 meta 不包含远端未下发的 conversations');
+  assert.deepEqual(limitedSessionsResult, { ok: true, sessions: [] },
+    'connect_sessions 只从收到的 meta 整理摘要，不绕过远端权限裁剪');
+  pass('无权限 Key 的 meta 字段裁剪由远端决定：connect_meta 原样返回响应，本地不补字段也不判断权限');
 
   before = connectRequests.length;
   result = await control.execute({ baseUrl: connect.url, action: 'message', sessionId: 'conv-1', text: 'hello from DSH' }, {});
@@ -477,16 +551,17 @@ try {
   pass('connect_action 拒绝空 action、非对象 fields 与 fields 内的 action，未发请求');
 
   assert.equal(
-    connectRequests.every((item) => item.url === '/api/meta' || item.url === '/api/action' || item.url === '/api/ea2a/message'),
+    connectRequests.every((item) => item.url === '/api/meta' || item.url === '/api/action'
+      || item.url === '/api/actions' || item.url === '/api/ea2a/message'),
     true,
     '使用入口只调用新接口，不依赖旧 /api/sessions 路由',
   );
   const catalog = await readJson(connect.url + '/api/actions');
   assert.equal(catalog.status, 200);
-  assert.ok(Array.isArray(catalog.body.actions));
+  assert.deepEqual(catalog.body, FAKE_ACTIONS);
   assert.ok(catalog.body.actions.some((row) => row.action === 'send-message'));
   assert.equal((await readJson(connect.url + '/api/sessions')).status, 404, '假服务器的旧路由为 404');
-  pass('假 Connect 的 /api/actions 提供动作目录（假服务器定义），旧 /api/sessions 路由返回 404 且工具未调用它');
+  pass('假 Connect 的 /api/actions 提供动作目录（假服务器定义，connect_actions 原样读取），旧 /api/sessions 路由返回 404 且工具未调用它');
 
   // 管理入口。
   const adminCtx = fakeCtx();
@@ -1306,6 +1381,8 @@ try {
   assert.ok(readme.includes('include:connect-admin'));
   assert.ok(readme.includes('apiKey'));
   assert.ok(readme.includes('connect_action'));
+  assert.ok(readme.includes('connect_actions'));
+  assert.ok(readme.includes('connect_meta'));
   assert.ok(readme.includes('/api/meta'));
   assert.ok(readme.includes('/api/action'));
   assert.ok(readme.includes('/api/actions'));

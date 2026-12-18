@@ -1,4 +1,4 @@
-# 使用入口：远程控制动作接口（connect_control、connect_sessions、connect_action）
+# 使用入口：远程控制动作与读取接口（connect_control、connect_sessions、connect_action、connect_actions、connect_meta）
 - insert:
     - id: connect-use
       name: '@local/dsh-connect'

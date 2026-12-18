@@ -2,7 +2,7 @@
  * DSH Connect 插件包：use 远程控制工具、comm EA2A 出站工具、receive EA2A 接收服务与 admin Key 管理。
  *
  * 入口由 cordis.patch.yml 的四行插入，config.mode 选择：
- *   use     connect_control / connect_sessions：Connect remote-control
+ *   use     connect_control / connect_sessions / connect_action / connect_actions / connect_meta：Connect remote-control
  *   comm    connect_comm：向任意 EA2A 终点发一条 Agent 消息
  *   receive DSH 接收入口：POST /api/ea2a/message，按信封 to.sessionId 投给指定 DSH 会话
  *   admin   本机 EA2A Key 管理页与 API
@@ -121,30 +121,35 @@ function baseUrlOf(raw, tool) {
 
 const CONNECT_CONTROL_SKILL = {
   name: 'connect-remote-control',
-  description: 'Connect remote control: list a Connect instance\'s conversations from /api/meta, send messages, run session commands or stop a reply through connect_sessions and connect_control, and run other permitted actions with connect_action.',
+  description: 'Connect remote control: read a Connect instance\'s permission-filtered meta and action catalog, list conversations, send messages, run session commands or stop a reply, and run other permitted actions with connect_sessions, connect_control, connect_action, connect_actions and connect_meta.',
   whenToUse: '当用户要求查看、操作或联系另一个 Connect 实例的会话时使用。每次调用先传该实例的 baseUrl。',
   source: 'bundled',
   content: [
     '# Connect remote control',
     '',
-    'connect_sessions、connect_control 与 connect_action 调用某一个 Connect 实例的 remote-control HTTP 接口。',
+    'connect_sessions、connect_control、connect_action、connect_actions 与 connect_meta 调用某一个 Connect 实例的 remote-control HTTP 接口。',
     '没有配置固定的目标地址：每次调用都必须传 baseUrl，它是那一个 Connect 实例的根地址，',
     '包含协议、主机与端口，不带 /api/... 路径，例如 http://127.0.0.1:3399。地址从当前任务或用户提供的信息里取；',
     '不要从一次调用沿用地址到另一个实例。',
     '',
     '1. 先列出会话：connect_sessions({ baseUrl })。请求 GET {baseUrl}/api/meta，把 conversations 整理为 { ok: true, sessions }，',
     '   每项含 sessionId、title、workspace、mode、permission、busy。从结果里取要操作的 sessionId。',
+    '   需要原始 meta 时用 connect_meta({ baseUrl })：请求 GET {baseUrl}/api/meta，原样返回 Connect 按当前 Key 权限裁剪的 meta；',
+    '   字段裁剪由 Connect 判定，本工具不补字段、不判断权限。',
     '2. 常用会话操作：connect_control({ baseUrl, action, sessionId, ... })，内部请求 POST {baseUrl}/api/action：',
     '   - action: "message"，参数 text：正文 { action: "send-message", conversationId: sessionId, text }。',
     '   - action: "command"，参数 command 与可选 args 对象：正文 { action: "session-command-run", sessionId, command, args }。',
     '     command 必须来自该实例的会话命令清单（例如 interrupt、compact），不要猜标识；args 按该命令声明的参数填写。',
     '   - action: "stop"：正文 { action: "interrupt", conversationId: sessionId }，停止该会话当前回复；不需要别的字段。',
     '',
-    '3. 其他动作：connect_action({ baseUrl, action, fields? })。fields 是对象，与 action 一起作为 POST {baseUrl}/api/action 的正文；',
-    '   fields 不能含 action。动作目录由远端 GET {baseUrl}/api/actions 提供，可调用动作与各动作的字段以该目录为准；',
-    '   不要猜动作名。本工具不维护本地动作白名单，权限由 Connect 按该远程控制 Key 判定。',
+    '3. 动作发现：先调用 connect_actions({ baseUrl })。请求 GET {baseUrl}/api/actions，原样返回 Connect 的动作目录；',
+    '   可调用动作与各动作的字段以该目录为准。connect_actions 与 connect_meta 不缓存、不硬编码、不裁剪远端结果。',
+    '4. 其他动作：connect_action({ baseUrl, action, fields? })。fields 是对象，与 action 一起作为 POST {baseUrl}/api/action 的正文；',
+    '   fields 不能含 action。action 与 fields 的字段以 connect_actions 的目录为准，不要猜动作名。',
+    '   本工具不维护本地动作白名单，权限由 Connect 按该远程控制 Key 判定。',
     '',
     '示例：connect_control({ baseUrl: "http://127.0.0.1:3399", action: "message", sessionId: "conv-...", text: "请继续" })',
+    '示例：connect_actions({ baseUrl: "http://127.0.0.1:3399" })',
     '示例：connect_action({ baseUrl: "http://127.0.0.1:3399", action: "<来自 /api/actions 的动作名>", fields: { ... } })',
     '',
     '鉴权由插件读取它配置的 keyEnv 环境变量（远程控制 Key，需有对应动作的权限）完成，参数里不要传密钥。',
@@ -387,11 +392,18 @@ function envelopeIdOf() {
 
 const REMOTE_META_PATH = '/api/meta';
 const REMOTE_ACTION_PATH = '/api/action';
+const REMOTE_ACTIONS_PATH = '/api/actions';
 
 /** 远程控制的一个动作：fields 原样合并 action 后 POST /api/action；权限由 Connect 判断。 */
 function remoteAction(baseUrl, cfg, action, fields, signal) {
   const body = Object.assign({}, fields || {}, { action });
   return request(baseUrl, cfg, 'POST', REMOTE_ACTION_PATH, body, signal, { env: cfg.keyEnv })
+    .then((res) => res.data);
+}
+
+/** 读取 remote-control 的只读接口；返回远端 JSON 原文。 */
+function remoteGet(baseUrl, cfg, path, signal) {
+  return request(baseUrl, cfg, 'GET', path, undefined, signal, { env: cfg.keyEnv })
     .then((res) => res.data);
 }
 
@@ -413,7 +425,7 @@ function sessionsOfMeta(meta) {
   }));
 }
 
-/** 使用入口：远程控制 Key 授权，会话列表、常用会话操作与通用动作三个工具。 */
+/** 使用入口：远程控制 Key 授权，会话列表、读 meta 与动作目录、常用会话操作与通用动作五个工具。 */
 function applyUse(ctx, cfg) {
   ctx.tools.register(defineTool({
     name: 'connect_control',
@@ -493,12 +505,51 @@ function applyUse(ctx, cfg) {
     output: outputOf(),
     async execute(args, exec) {
       const baseUrl = baseUrlOf(args.baseUrl, 'connect_sessions');
-      const res = await request(baseUrl, cfg, 'GET', REMOTE_META_PATH, undefined, exec && exec.signal,
-        { env: cfg.keyEnv });
-      return { ok: true, sessions: sessionsOfMeta(res.data) };
+      const meta = await remoteGet(baseUrl, cfg, REMOTE_META_PATH, exec && exec.signal);
+      return { ok: true, sessions: sessionsOfMeta(meta) };
     },
     presentCall() {
       return { card: 'generic', kind: 'read', title: 'List Connect sessions' };
+    },
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'connect_actions',
+    description: 'Read the action catalog of a Connect instance: GET {baseUrl}/api/actions. Returns the Connect response unchanged; the catalog and which actions the remote control key may run are decided by Connect, not by this tool. Pass baseUrl, the root URL of the Connect instance (for example http://127.0.0.1:3399), on every call; there is no configured target. Use it before connect_action.',
+    parameters: {
+      baseUrl: {
+        type: 'string',
+        required: true,
+        description: 'Root URL of the Connect instance whose action catalog to read, for example http://127.0.0.1:3399. Pass it on every call.',
+      },
+    },
+    output: outputOf(),
+    async execute(args, exec) {
+      const baseUrl = baseUrlOf(args.baseUrl, 'connect_actions');
+      return remoteGet(baseUrl, cfg, REMOTE_ACTIONS_PATH, exec && exec.signal);
+    },
+    presentCall() {
+      return { card: 'generic', kind: 'read', title: 'List Connect actions' };
+    },
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'connect_meta',
+    description: 'Read the permission-filtered meta of a Connect instance: GET {baseUrl}/api/meta. Returns the Connect response unchanged; which fields are present is decided and filtered by Connect for the configured remote control key. This tool does not add or filter fields, and does not decide permissions. Pass baseUrl, the root URL of the Connect instance (for example http://127.0.0.1:3399), on every call; there is no configured target.',
+    parameters: {
+      baseUrl: {
+        type: 'string',
+        required: true,
+        description: 'Root URL of the Connect instance whose meta to read, for example http://127.0.0.1:3399. Pass it on every call.',
+      },
+    },
+    output: outputOf(),
+    async execute(args, exec) {
+      const baseUrl = baseUrlOf(args.baseUrl, 'connect_meta');
+      return remoteGet(baseUrl, cfg, REMOTE_META_PATH, exec && exec.signal);
+    },
+    presentCall() {
+      return { card: 'generic', kind: 'read', title: 'Read Connect meta' };
     },
   }));
 

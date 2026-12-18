@@ -6,7 +6,7 @@
 
 | 插件入口 | 行标识 | 工具 / 路径 | 对端接口 | 作用 |
 | --- | --- | --- | --- | --- |
-| 使用 | `include:connect-use` | 工具 `connect_control`、`connect_sessions`、`connect_action` | Connect remote-control：`GET /api/meta`、`POST /api/action`；动作目录 `GET /api/actions` | 列出会话；向会话发消息、执行会话命令、停止当前回复；调用目录内允许的其他动作 |
+| 使用 | `include:connect-use` | 工具 `connect_control`、`connect_sessions`、`connect_action`、`connect_actions`、`connect_meta` | Connect remote-control：`GET /api/meta`、`POST /api/action`、`GET /api/actions` | 读取权限裁剪后的 meta 与动作目录；列出会话；向会话发消息、执行会话命令、停止当前回复；调用目录内允许的其他动作 |
 | 通信 | `include:connect-comm` | 工具 `connect_comm` | 任意 EA2A v1 终点：`POST {baseUrl}/api/ea2a/message` | 以当前 DSH 会话身份向目标端点指定会话发送 Agent 消息；`apiKey` 可选 |
 | 接收 | `include:connect-receive` | DSH 自建 `POST /api/ea2a/message` | 任意 EA2A 发送端，包括 Connect remote-comm 与 DSH 自己 | 按当前 Key 表鉴权（没有启用 Key 时免鉴权），按 `to.sessionId` 投递到指定 DSH 会话 |
 | 管理 | `include:connect-admin` | 本机管理页 `/` 与 `/api/ea2a/keys` | 无 | 创建、改名、调整会话范围、启停与删除 EA2A Key |
@@ -15,9 +15,9 @@
 
 ## 每次调用指定 baseUrl
 
-本包在配置里不保存目标实例地址，也不设默认地址。`connect_sessions`、`connect_control`、`connect_action`、`connect_comm` 都把 `baseUrl` 作为必填调用参数：
+本包在配置里不保存目标实例地址，也不设默认地址。`connect_sessions`、`connect_control`、`connect_action`、`connect_actions`、`connect_meta`、`connect_comm` 都把 `baseUrl` 作为必填调用参数：
 
-- `connect_sessions` / `connect_control` / `connect_action`：`baseUrl` 是那一个 Connect 实例 remote-control 接口的根地址，例如 `http://127.0.0.1:3399`。`connect_sessions` 请求 `/api/meta`；`connect_control` 与 `connect_action` 请求 `/api/action`。
+- `connect_sessions` / `connect_control` / `connect_action` / `connect_actions` / `connect_meta`：`baseUrl` 是那一个 Connect 实例 remote-control 接口的根地址，例如 `http://127.0.0.1:3399`。`connect_sessions` 与 `connect_meta` 请求 `/api/meta`；`connect_control` 与 `connect_action` 请求 `/api/action`；`connect_actions` 请求 `/api/actions`。
 - `connect_comm`：`baseUrl` 是接收 EA2A 消息的端点根地址。Connect remote-comm 例如 `http://127.0.0.1:3400`，本 DSH 接收入口例如 `http://127.0.0.1:3421`。工具请求 `{baseUrl}/api/ea2a/message`。
 
 `baseUrl` 须带 `http://` 或 `https://`，末尾多余的 `/` 会被去掉。缺省或空串在调用时报错，不会回退到任何默认地址。配置里残留 `baseUrl` 或 `commBaseUrl` 会在启动时报错。
@@ -28,7 +28,7 @@
 
 | 入口 | Skill 名 | 告诉 Agent 什么 |
 | --- | --- | --- |
-| 使用 | `connect-remote-control` | 先用 `connect_sessions({ baseUrl })` 取 sessionId；`connect_control` 的三个常用操作走 `POST /api/action`；用 `connect_action({ baseUrl, action, fields? })` 调用目录内的其他动作，动作目录来自远端 `/api/actions`；每个参数、错误与不要传密钥 |
+| 使用 | `connect-remote-control` | 用 `connect_meta({ baseUrl })` 读原始 meta，用 `connect_actions({ baseUrl })` 读动作目录，用 `connect_sessions({ baseUrl })` 取 sessionId；`connect_control` 的三个常用操作走 `POST /api/action`；用 `connect_action({ baseUrl, action, fields? })` 调用目录内的其他动作；每个参数、错误与不要传密钥 |
 | 通信 | `connect-ea2a-outbound` | `connect_comm({ baseUrl, apiKey?, sessionId, text?, images?, about?, replyTo?, id? })`；可选 apiKey 是秘密，省略或空串时不带 Authorization 头；EA2A v1 信封、当前 DSH 会话来源、幂等重试与 Key 范围；可发给 Connect、DSH 或别的 EA2A 软件 |
 | 接收 | `connect-ea2a-inbox` | DSH 侧监听地址与路径、`to.sessionId` 路由任意 DSH 会话、没有启用 Key 时免鉴权、Key 表与范围、状态码、启动警告与幂等、Connect 目标表与本 DSH 发送方式 |
 
@@ -73,7 +73,7 @@ DSH 的 `plugin_manager` 工具按下面的步骤安装本包。`install_bundle`
 1. `install_bundle`，`target` 填本目录绝对路径。
 2. `set_bundle` 启用这个 bundle。
 3. `set_plugin` 启用四行入口：`include:connect-use`、`include:connect-comm`、`include:connect-receive`、`include:connect-admin`。`list_plugins` 返回的行标识就是这几个值。可以先启用 `include:connect-admin`，管理入口独立运行，不依赖接收入口；在管理页创建 Key 后再启用 `include:connect-receive`。四个入口的启用顺序不限。
-4. 确认 `connect_control`、`connect_sessions`、`connect_action`、`connect_comm` 出现在工具表，`connect-remote-control`、`connect-ea2a-outbound`、`connect-ea2a-inbox` 出现在 skill 清单里；DSH 日志出现 `connect receive listening: host=127.0.0.1 port=3421 keys=<数>` 与 `connect admin listening: host=127.0.0.1 port=3422 file=<路径>`。没有启用 Key 时接收入口仍会启动，并记录 `connect receive EA2A is unauthenticated: no enabled EA2A key; configure an API Key through connect-admin first`。
+4. 确认 `connect_control`、`connect_sessions`、`connect_action`、`connect_actions`、`connect_meta`、`connect_comm` 出现在工具表，`connect-remote-control`、`connect-ea2a-outbound`、`connect-ea2a-inbox` 出现在 skill 清单里；DSH 日志出现 `connect receive listening: host=127.0.0.1 port=3421 keys=<数>` 与 `connect admin listening: host=127.0.0.1 port=3422 file=<路径>`。没有启用 Key 时接收入口仍会启动，并记录 `connect receive EA2A is unauthenticated: no enabled EA2A key; configure an API Key through connect-admin first`。
 5. 在浏览器打开 `http://127.0.0.1:3422/`，输入 `CONNECT_ADMIN_KEY` 的值，创建 EA2A Key。
 
 配置改动走 `cordis.patch.yml` 的 `config`，不要手写 profile 的 `package.json` 或 `cordis.patch.yml`。
@@ -104,6 +104,10 @@ DSH 的 `plugin_manager` 工具按下面的步骤安装本包。`install_bundle`
 
 使用入口需要远程控制 Key；动作是否可用由 Connect 按 Key 的权限判定。`connect_sessions` 的参数只有 `baseUrl`。它请求 `GET {baseUrl}/api/meta`，读取返回的 `conversations` 与 `workspaces`，返回 `{ ok: true, sessions }`：每项含 `sessionId`（会话 id）、`title`、`workspace`（按 `workspaceId` 从 `workspaces` 的 `path` 取，取不到为空串）、`mode`、`permission`（会话行的 `permissionPreset`）与 `busy`（`pending` 为 true）。没有 id 的会话行被跳过；`conversations` 或 `workspaces` 缺失时给空数组。`sessions` 是摘要，不是 `/api/meta` 的原文。
 
+`connect_meta({ baseUrl })` 的参数只有 `baseUrl`，请求 `GET {baseUrl}/api/meta`，原样返回 Connect 按当前 Key 权限裁剪的 meta。字段裁剪由 Connect 判定，本包不补字段、不判断权限。`connect_sessions` 是同一份 meta 的会话摘要视图。
+
+`connect_actions({ baseUrl })` 的参数只有 `baseUrl`，请求 `GET {baseUrl}/api/actions`，原样返回 Connect 的动作目录。调用 `connect_action` 前先用它确认动作名与字段；目录由 Connect 决定，本包不硬编码、不缓存，也不判断权限。
+
 `connect_control` 用 `action` 选择一个常用会话操作；`baseUrl` 与 `sessionId` 必填。三个操作都向 `{baseUrl}/api/action` 发 `POST`：
 
 | action | 请求正文 | 其他参数 |
@@ -112,7 +116,7 @@ DSH 的 `plugin_manager` 工具按下面的步骤安装本包。`install_bundle`
 | `command` | `{ "action": "session-command-run", "sessionId": "<sessionId>", "command": "...", "args": {...} }` | `command` 必填，取 Connect 当前会话命令清单里的命令标识；`args` 可选，必须是对象 |
 | `stop` | `{ "action": "interrupt", "conversationId": "<sessionId>" }` | 无 |
 
-`connect_action({ baseUrl, action, fields? })` 是通用动作工具：`action` 必填；`fields` 是可选的 JSON 对象，不能含 `action`。工具把 `fields` 的字段与 `action` 合并为 `{ ...fields, "action": action }`，`POST {baseUrl}/api/action`，原样返回该动作的结果对象。可调用动作与各动作需要的字段由远端 `GET {baseUrl}/api/actions` 的动作目录提供；本包不在本地维护动作名单，也不做权限判断。`connect_control` 的三个操作和 `connect_action` 使用同一个 `/api/action` 请求与同一套鉴权。
+`connect_action({ baseUrl, action, fields? })` 是通用动作工具：`action` 必填；`fields` 是可选的 JSON 对象，不能含 `action`。工具把 `fields` 的字段与 `action` 合并为 `{ ...fields, "action": action }`，`POST {baseUrl}/api/action`，原样返回该动作的结果对象。可调用动作与各动作需要的字段由 `connect_actions({ baseUrl })` 从远端 `GET {baseUrl}/api/actions` 读取的目录提供；本包不在本地维护动作名单，也不做权限判断。`connect_control` 的三个操作和 `connect_action` 使用同一个 `/api/action` 请求与同一套鉴权。
 
 会话命令的清单来自 Connect 的 `data/session-command/commands.json`，默认有 `compact` 与 `interrupt`，都不带参数。`args` 按清单里该命令声明的参数名填写。
 
@@ -323,8 +327,8 @@ npm pack --dry-run
 `verify/verify.mjs` 用 `node:module` 的 resolve hook 把 `@deepseek-ai/dsh-tools` 换成本地测试桩，用假 DSH 上下文调用 `apply`，并对本地假 HTTP 服务断言：
 
 - 四个工具都必须带非空 `baseUrl`，不带时报错且不发请求；旧的配置字段 `baseUrl`/`commBaseUrl` 与未知配置键被拒绝。
-- `connect_sessions` 请求 `GET /api/meta`，把 `conversations` 与 `workspaces` 整理成六字段会话摘要；`connect_control` 的 message、command、stop 与 `connect_action` 都向 `/api/action` 发对应动作正文，远程控制 Bearer 不变。假服务器的旧 `/api/sessions` 路由返回 404，工具不依赖旧路由；`connect_action` 合并 `fields`、拒绝含 `action` 的 fields，并原样返回动作结果（含 `ok: false`）。
-- 假服务器的 `GET /api/actions` 提供动作目录；`connect_action` 不硬编码本地动作名单。
+- `connect_sessions` 请求 `GET /api/meta`，把 `conversations` 与 `workspaces` 整理成六字段会话摘要；`connect_meta` 原样返回完整 meta，以及远端按受限 Key 裁剪后的 meta；`connect_control` 的 message、command、stop 与 `connect_action` 都向 `/api/action` 发对应动作正文，远程控制 Bearer 不变。假服务器的旧 `/api/sessions` 路由返回 404，工具不依赖旧路由；`connect_action` 合并 `fields`、拒绝含 `action` 的 fields，并原样返回动作结果（含 `ok: false`）。
+- 假服务器的 `GET /api/actions` 提供动作目录，`connect_actions` 原样返回该响应；`connect_action` 不硬编码本地动作名单。
 - `connect_comm` 的 `apiKey` 有值才带 `Authorization: Bearer`，省略或空串时不带该头、不读环境变量；`apiKey` 不进信封、id、回执、错误文本或日志，服务端回显 Authorization 时被遮蔽。EA2A v1 信封、`Idempotency-Key`、`from`、`about`、`replyTo`、`images`、幂等 id 不变。
 - 管理 API：缺令牌 401、EA2A Key 不能当管理令牌、Key 列表、创建（令牌只在创建响应出现）、改名、改会话范围、启停、删除、文件只存摘要、`lastUsedAt` 只在真实 Key 请求后更新、未知 id 404。
 - 接收入口：没有启用 Key 时仍启动并记录免鉴权警告，无 Authorization 可投递，旧/坏/管理令牌被忽略，任意已有会话可达，匿名去重；有启用 Key 时缺/坏令牌 401、停用 403、范围 403；全部停用后回落免鉴权且 `lastUsedAt` 不变，重新启用后恢复鉴权；匿名在途请求不阻塞启用 Key 后的同 id 请求；任意 `to.sessionId` 路由、404、409、幂等、并发、图片、校验与健康检查。
@@ -332,7 +336,7 @@ npm pack --dry-run
 - DSH 自己发到另一个 DSH 会话的往返：`connect_comm` 经本机 receive HTTP 服务投递，Bearer 用 Key 表内的 Key，目标会话收到带发送会话 ID/标题的消息。
 - 三个 skill 的关键事实：`baseUrl` 必填、可选 `apiKey`、`from` 自动取当前 DSH 会话、`to.sessionId` 任意会话路由、免鉴权开关、Key 表与范围、状态码与幂等、新 `/api/meta` 与 `/api/action` 接口。
 
-本轮结果：`node --check index.js` 及 `lib/*.js` 语法检查通过；`node verify/verify.mjs` 的 47 组全部通过；`npm pack --dry-run` 列出 13 个文件，包含 `index.js`、`lib/`、`cordis.patch.yml` 与 locale。验证使用假 DSH 上下文；没有在真实 DSH 进程中安装或加载本 bundle，也没有与真实 Connect 实例联调。真实 `ctx.sessionController.resolveAgent`、`ctx.attachments.saveImages`、`ctx.sessionQuery.readTitle`、工具执行上下文与实际环境变量交互未在本轮验证；`@deepseek-ai/dsh-tools` 的 `defineTool` 存在与 0.3.0-rc.2 的签名已通过安装版本的文档与源码核对。
+本轮结果：`node --check index.js` 及 `lib/*.js` 语法检查通过；`node verify/verify.mjs` 的 50 组全部通过；`npm pack --dry-run` 列出 13 个文件，包含 `index.js`、`lib/`、`cordis.patch.yml` 与 locale。验证使用假 DSH 上下文；没有在真实 DSH 进程中安装或加载本 bundle，也没有与真实 Connect 实例联调。真实 `ctx.sessionController.resolveAgent`、`ctx.attachments.saveImages`、`ctx.sessionQuery.readTitle`、工具执行上下文与实际环境变量交互未在本轮验证；`@deepseek-ai/dsh-tools` 的 `defineTool` 存在与 0.3.0-rc.2 的签名已通过安装版本的文档与源码核对。
 
 ## 未解决与限制
 
